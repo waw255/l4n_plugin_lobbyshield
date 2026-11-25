@@ -1,0 +1,195 @@
+#include "core.h"
+#include "installed_maps.h"
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <windows.h>
+
+using namespace lobbyscreening;
+
+int wmain(int argc, wchar_t** argv) {
+    Planner planner;
+    planner.reset();
+    Query first;
+    assert(planner.next(first));
+    assert(first.key() == Query{}.key());
+    Batch batch;
+    batch.status = "success";
+    batch.query = first;
+    batch.timestamp = "2026-01-01T00:00:00Z";
+    batch.returned = 50;
+    Lobby first_lobby;
+    first_lobby.id = 1099511627788ULL;
+    first_lobby.metadata = {{"Game:campaign", "custom_campaign"}, {"Members:numPlayers", "99"}, {"Members:numSlots", "8"}};
+    batch.lobbies.push_back(first_lobby);
+    planner.observe(batch);
+    assert(planner.saturated() == 1);
+    bool saw_campaign = false;
+    bool saw_state = false;
+    Query query;
+    std::set<std::string> keys;
+    while (planner.next(query)) {
+        assert(keys.insert(query.key()).second);
+        if (query.campaign == "custom_campaign") saw_campaign = true;
+        if (query.state == "lobby") saw_state = true;
+    }
+    assert(saw_campaign && saw_state);
+    SearchOptions constrained;
+    constrained.mode = "coop";
+    constrained.state = "playing";
+    constrained.difficulty = "hard";
+    constrained.result_limit = 10;
+    planner.reset(constrained);
+    bool game = false, finale = false;
+    while (planner.next(query)) {
+        assert(query.mode == "coop" && query.difficulty == "hard");
+        assert(query.state == "game" || query.state == "finale");
+        game |= query.state == "game";
+        finale |= query.state == "finale";
+        Batch split;
+        split.query = query; split.status = "success"; split.returned = 10;
+        split.lobbies.push_back(first_lobby);
+        planner.observe(split);
+    }
+    assert(game && finale && planner.saturated() >= 2);
+    std::string validation_error;
+    assert(valid_search_options(constrained, validation_error));
+    constrained.result_limit = 51;
+    assert(!valid_search_options(constrained, validation_error));
+    constrained.result_limit = 10;
+    constrained.use_near = true;
+    assert(!valid_search_options(constrained, validation_error));
+    constrained.near_key = "rank";
+    assert(valid_search_options(constrained, validation_error));
+    Lobby display_lobby;
+    display_lobby.metadata = {{"Game:campaign", "L4D2C13"}, {"Game:state", "finale"}, {"Game:difficulty", "hard"}, {"Members:numPlayers", "99"}, {"Members:numSlots", "8"}};
+    SearchOptions display;
+    display.state = "playing"; display.difficulty = "hard"; display.campaign_filter = CampaignFilter::Official;
+    assert(campaign_type(display_lobby) == CampaignType::Official);
+    assert(campaign_name(display_lobby) == "刺骨寒溪");
+    assert(matches_display(display_lobby, display, false, ""));
+    assert(!matches_display(display_lobby, display, true, ""));
+    display_lobby.metadata = {{"Game:campaign", "custom"}, {"Game:MissionInfo:MissionFile", "missions/l4d_custom.txt"}};
+    assert(campaign_type(display_lobby) == CampaignType::Unknown);
+    display = {}; display.campaign_filter = CampaignFilter::Addon;
+    assert(!matches_display(display_lobby, display, false, ""));
+    display_lobby.metadata.push_back({"Game:MissionInfo:BuiltIn", "0"});
+    assert(matches_display(display_lobby, display, false, ""));
+    display.campaign_filter = CampaignFilter::NotInstalled;
+    assert(!matches_display(display_lobby, display, false, ""));
+    display_lobby.install_state = InstallState::NotInstalled;
+    assert(matches_display(display_lobby, display, false, ""));
+    assert(install_state_from_evidence(true, false, true, false, 0) == InstallState::Installed);
+    assert(install_state_from_evidence(false, false, true, true, 4) == InstallState::Installed);
+    assert(install_state_from_evidence(false, true, true, true, 0) == InstallState::NotInstalled);
+    assert(install_state_from_evidence(false, false, true, true, 0) == InstallState::Unknown);
+    assert(install_state_from_evidence(false, true, true, false, 0) == InstallState::Unknown);
+    assert(install_state_from_evidence(false, true, true, true, 1 | 16) == InstallState::Unknown);
+    assert(install_state_from_evidence(false, true, true, true, 1) == InstallState::NotInstalled);
+    Batch exported;
+    exported.query.options.distance = 3;
+    exported.has_display_filter = true;
+    exported.display_options.state = "playing";
+    exported.display_options.campaign_filter = CampaignFilter::Addon;
+    exported.display_text = "map";
+    const auto exported_json = batch_json(exported);
+    assert(exported_json.find("\"distance\":3") != std::string::npos);
+    assert(exported_json.find("\"display_filter\":{\"campaign\":2,\"state\":\"playing\"") != std::string::npos);
+    std::string tree("txt\0missions\0CustomMap\0", 23);
+    tree.append(18, '\0');
+    tree[tree.size() - 1] = tree[tree.size() - 2] = static_cast<char>(0xff);
+    tree.append(3, '\0');
+    std::string vpk(12, '\0');
+    vpk[0] = 0x34; vpk[1] = 0x12; vpk[2] = static_cast<char>(0xaa); vpk[3] = 0x55; vpk[4] = 1; vpk[8] = static_cast<char>(tree.size());
+    vpk += tree;
+    std::istringstream vpk_input(vpk);
+    std::set<std::string> missions;
+    assert(read_vpk_missions(vpk_input, missions));
+    assert(missions.count("missions/custommap.txt") == 1);
+    std::istringstream broken(vpk.substr(0, vpk.size() - 2));
+    assert(!read_vpk_missions(broken, missions));
+    if (argc >= 2) {
+        std::ifstream actual_file(std::filesystem::path(argv[1]), std::ios::binary);
+        std::set<std::string> actual_missions;
+        assert(actual_file && read_vpk_missions(actual_file, actual_missions));
+        assert(actual_missions.count("missions/tumtara2015.txt") == 1);
+        std::cout << "Real VPK mission index verified\n";
+    }
+    if (argc == 3) {
+        InstalledMaps actual_maps;
+        actual_maps.start(std::filesystem::path(argv[2]));
+        for (int attempts = 0; attempts < 3000 && !actual_maps.finished(); ++attempts) Sleep(10);
+        assert(actual_maps.finished());
+        assert(actual_maps.contains("missions/tumtara2015.txt"));
+        std::cout << "Real installation scan " << (actual_maps.complete() ? "complete" : "partial") << '\n';
+    }
+    wchar_t map_temp[MAX_PATH]{};
+    assert(GetTempPathW(MAX_PATH, map_temp));
+    const auto maps_path = std::filesystem::path(map_temp) / (L"LobbyScreeningMaps-" + std::to_wstring(GetCurrentProcessId()));
+    const auto addons = maps_path / L"left4dead2" / L"addons";
+    std::filesystem::create_directories(addons);
+    {
+        std::ofstream map_file(addons / L"custom.vpk", std::ios::binary);
+        map_file.write(vpk.data(), static_cast<std::streamsize>(vpk.size()));
+    }
+    InstalledMaps maps;
+    maps.start(maps_path);
+    for (int attempts = 0; attempts < 500 && !maps.finished(); ++attempts) Sleep(10);
+    assert(maps.finished() && maps.complete());
+    assert(maps.contains("missions\\CustomMap.txt"));
+    assert(!maps.contains("missions/absent.txt"));
+    std::filesystem::remove_all(maps_path);
+    Catalog catalog;
+    catalog.merge(batch);
+    batch.timestamp = "2026-01-01T00:00:01Z";
+    batch.lobbies[0].metadata[1].second = "1";
+    catalog.merge(batch);
+    assert(catalog.records().size() == 1);
+    assert(catalog.records().begin()->second.observations == 2);
+    assert(catalog.records().begin()->second.lobby.value("members:numplayers") == "1");
+    assert(catalog.records().begin()->second.lobby.value("missing").empty());
+    assert(!timed_out(100, 25099, 25000));
+    assert(timed_out(100, 25100, 25000));
+    assert(!timed_out(100, 99, 25000));
+    assert(ip_text(0x7f000001) == "127.0.0.1");
+    std::uint32_t endpoint_ip = 0;
+    std::uint16_t endpoint_port = 0;
+    assert(parse_ipv4_endpoint("127.0.0.1:27015", endpoint_ip, endpoint_port));
+    assert(endpoint_ip == 0x7f000001 && endpoint_port == 27015);
+    assert(!parse_ipv4_endpoint("127.0.0.256:27015", endpoint_ip, endpoint_port));
+    assert(!parse_ipv4_endpoint("127.0.0.1:65536", endpoint_ip, endpoint_port));
+    assert(!parse_ipv4_endpoint("127.0.0.1:27015extra", endpoint_ip, endpoint_port));
+    assert(!parse_ipv4_endpoint("0.0.0.0:27015", endpoint_ip, endpoint_port));
+    assert(lobby_join_url(0).empty());
+    assert(lobby_join_url(109775241268587389ULL) == L"steam://joinlobby/550/109775241268587389");
+    HotkeyEdge hotkey;
+    assert(!hotkey.update(false, true, true, false));
+    assert(hotkey.update(true, true, true, false));
+    assert(!hotkey.update(true, true, true, true));
+    assert(!hotkey.update(true, true, true, false));
+    assert(!hotkey.update(true, true, false, false));
+    assert(hotkey.update(true, true, false, true));
+    assert(!hotkey.update(true, false, false, false));
+    batch.lobbies[0].metadata.push_back({"invalid", std::string("\xff", 1)});
+    const std::string line = batch_json(batch);
+    assert(line.find("\"steam_member_count\":null") != std::string::npos);
+    assert(line.find("\"server\":null") != std::string::npos);
+    assert(line.find("\"value_bytes_hex\":\"ff\"") != std::string::npos);
+    assert(line.find("\"possibly_truncated\":true") != std::string::npos);
+    wchar_t temp[MAX_PATH]{};
+    assert(GetTempPathW(MAX_PATH, temp));
+    const std::filesystem::path path = std::filesystem::path(temp) / (L"lobbyscreening-test-" + std::to_wstring(GetCurrentProcessId()) + L".jsonl");
+    std::string error;
+    assert(append_batch(path.wstring(), batch, error));
+    assert(append_batch(path.wstring(), batch, error));
+    std::ifstream file(path, std::ios::binary);
+    std::string saved_first, saved_second;
+    std::getline(file, saved_first);
+    std::getline(file, saved_second);
+    assert(saved_first == line && saved_second == line);
+    file.close();
+    std::filesystem::remove(path);
+    std::cout << "core tests passed\n";
+}
