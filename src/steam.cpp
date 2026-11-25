@@ -1,0 +1,374 @@
+#include "steam.h"
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+namespace lobbyscreening {
+namespace {
+
+std::atomic<bool> diagnostics_enabled{false};
+
+template<typename Function>
+bool resolve(HMODULE module, Function& target, const char* name, std::string& error) {
+    target = reinterpret_cast<Function>(GetProcAddress(module, name));
+    if (!target) error = std::string("Steam API 缺少接口: ") + name;
+    return target != nullptr;
+}
+
+std::uint64_t milliseconds() { return GetTickCount64(); }
+
+}
+
+std::wstring plugin_directory() {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&plugin_directory), &module)) return {};
+    std::vector<wchar_t> buffer(32768);
+    const DWORD length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (!length || length >= buffer.size()) return {};
+    return std::filesystem::path(buffer.data()).parent_path().wstring();
+}
+
+std::wstring data_directory() {
+    const auto plugins = std::filesystem::path(plugin_directory());
+    return plugins.empty() || plugins.parent_path().empty() ? std::wstring{} : (plugins.parent_path() / L"LobbyScreening").wstring();
+}
+
+std::wstring config_directory() {
+    const auto plugins = std::filesystem::path(plugin_directory());
+    return plugins.empty() ? std::wstring{} : (plugins / L"LobbyScreening" / L"cfg").wstring();
+}
+
+void diagnostic(const std::string& message) {
+    if (!diagnostics_enabled.load()) return;
+    const auto directory = data_directory();
+    if (directory.empty()) return;
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    std::ofstream file(std::filesystem::path(directory) / L"diagnostic.log", std::ios::app | std::ios::binary);
+    if (file) file << now_utc() << " " << message << '\n';
+}
+
+SteamCallResult::SteamCallResult(Controller* instance) : owner(instance) {}
+void SteamCallResult::Run(void* result) { owner->complete(result, false, 0); }
+void SteamCallResult::Run(void* result, bool failed, std::uint64_t call) { owner->complete(result, failed, call); }
+int SteamCallResult::GetCallbackSizeBytes() { return static_cast<int>(sizeof(std::uint32_t)); }
+
+bool SteamFunctions::load(std::string& error) {
+    HMODULE module = GetModuleHandleW(L"steam_api.dll");
+    if (!module) { error = "游戏尚未加载 steam_api.dll。"; return false; }
+    ugc_interface = reinterpret_cast<Interface>(GetProcAddress(module, "SteamAPI_SteamUGC_v016"));
+    item_state = reinterpret_cast<ItemState>(GetProcAddress(module, "SteamAPI_ISteamUGC_GetItemState"));
+    return resolve(module, matchmaking_interface, "SteamAPI_SteamMatchmaking_v009", error) &&
+           resolve(module, user_interface, "SteamAPI_SteamUser_v021", error) &&
+           resolve(module, utils_interface, "SteamAPI_SteamUtils_v010", error) &&
+           resolve(module, logged_on, "SteamAPI_ISteamUser_BLoggedOn", error) &&
+           resolve(module, app_id, "SteamAPI_ISteamUtils_GetAppID", error) &&
+           resolve(module, distance, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListDistanceFilter", error) &&
+           resolve(module, result_count, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListResultCountFilter", error) &&
+           resolve(module, string_filter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter", error) &&
+           resolve(module, numerical_filter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListNumericalFilter", error) &&
+           resolve(module, near_filter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListNearValueFilter", error) &&
+           resolve(module, slots_filter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListFilterSlotsAvailable", error) &&
+           resolve(module, request, "SteamAPI_ISteamMatchmaking_RequestLobbyList", error) &&
+           resolve(module, register_result, "SteamAPI_RegisterCallResult", error) &&
+           resolve(module, unregister_result, "SteamAPI_UnregisterCallResult", error) &&
+           resolve(module, get_lobby, "SteamAPI_ISteamMatchmaking_GetLobbyByIndex", error) &&
+           resolve(module, get_data_count, "SteamAPI_ISteamMatchmaking_GetLobbyDataCount", error) &&
+           resolve(module, get_data, "SteamAPI_ISteamMatchmaking_GetLobbyDataByIndex", error) &&
+           resolve(module, get_members, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers", error) &&
+           resolve(module, get_limit, "SteamAPI_ISteamMatchmaking_GetLobbyMemberLimit", error) &&
+           resolve(module, get_server, "SteamAPI_ISteamMatchmaking_GetLobbyGameServer", error);
+}
+
+Controller::Controller(Clock clock) : callback_(this), clock_(clock ? clock : milliseconds) {}
+
+bool Controller::ready() {
+    if (!steam_.load(status_)) return false;
+    void* user = steam_.user_interface();
+    void* utils = steam_.utils_interface();
+    matchmaking_ = steam_.matchmaking_interface();
+    if (!user || !utils || !matchmaking_) { status_ = "Steam 接口尚未初始化，请稍后重试。"; return false; }
+    if (steam_.app_id(utils) != 550) { status_ = "Steam 应用 ID 不是 550。"; return false; }
+    if (!steam_.logged_on(user)) { status_ = "Steam 尚未登录或连接。"; return false; }
+    return true;
+}
+
+bool Controller::ensure_log() {
+    if (!log_path_.empty()) return true;
+    const auto directory = data_directory();
+    if (directory.empty()) { status_ = "无法找到日志目录。"; return false; }
+    std::error_code error;
+    const auto sessions = std::filesystem::path(directory) / L"sessions";
+    std::filesystem::create_directories(sessions, error);
+    if (error) { status_ = "无法创建日志目录，请检查权限。"; return false; }
+    SYSTEMTIME time{};
+    GetSystemTime(&time);
+    wchar_t name[96]{};
+    swprintf_s(name, L"%04u%02u%02u-%02u%02u%02u-%03u-%lu.jsonl", time.wYear, time.wMonth, time.wDay,
+               time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, GetCurrentProcessId());
+    log_path_ = (sessions / name).wstring();
+    Batch start;
+    start.timestamp = now_utc();
+    start.status = "session_start";
+    std::string write_error;
+    if (!append_batch(log_path_, start, write_error)) { status_ = "无法创建日志文件。"; log_path_.clear(); return false; }
+    return true;
+}
+
+bool Controller::set_debug_logging(bool enabled) {
+    if (!enabled) {
+        debug_logging_ = false;
+        diagnostics_enabled.store(false);
+        log_path_.clear();
+        return true;
+    }
+    if (debug_logging_) return true;
+    if (!ensure_log()) return false;
+    debug_logging_ = true;
+    diagnostics_enabled.store(true);
+    diagnostic("Debug logging enabled");
+    return true;
+}
+
+bool Controller::write_log(const Batch& batch) {
+    if (!debug_logging_) return true;
+    std::string error;
+    if (append_batch(log_path_, batch, error)) return true;
+    diagnostic("Log write failed: " + error);
+    set_debug_logging(false);
+    status_ = "日志写入失败，已关闭调试日志：" + error;
+    return false;
+}
+
+bool Controller::start(bool continuous, const SearchOptions& options) {
+    if (running_) { status_ = "搜索正在进行，请先停止。"; return false; }
+    tick();
+    if (waiting()) { status_ = "上次请求仍在等待，请稍候。"; return false; }
+    if (!valid_search_options(options, status_) || !ready()) return false;
+    Batch start;
+    start.timestamp = now_utc();
+    start.status = "search_start";
+    start.query.mode = options.mode;
+    start.query.state = options.state;
+    start.query.difficulty = options.difficulty;
+    start.query.options = options;
+    if (!write_log(start)) return false;
+    wchar_t executable[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+    if (length && length < std::size(executable)) installed_maps_.start(std::filesystem::path(executable).parent_path());
+    options_ = options;
+    planner_.reset(options_);
+    catalog_.clear();
+    batches_ = 0;
+    saturated_ = 0;
+    current_query_text_.clear();
+    maps_refreshed_ = false;
+    continuous_ = continuous;
+    running_ = true;
+    has_retry_ = false;
+    failures_ = 0;
+    next_ms_ = 0;
+    status_ = "已开始；请勿同时使用游戏原生大厅搜索。";
+    diagnostic("Search started");
+    return true;
+}
+
+void Controller::stop() {
+    running_ = false;
+    has_retry_ = false;
+    status_ = waiting() ? "已停止新请求，正在等待当前请求。" : "搜索已停止。";
+    diagnostic("Search stopped");
+}
+
+void Controller::clear_results() { catalog_.clear(); }
+
+bool Controller::waiting() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return in_flight_call_ != 0;
+}
+
+bool Controller::issue(const Query& query) {
+    if (waiting()) return false;
+    const auto& options = query.options;
+    steam_.distance(matchmaking_, options.distance);
+    steam_.result_count(matchmaking_, options.result_limit);
+    if (options.available_slots > 0) steam_.slots_filter(matchmaking_, options.available_slots);
+    for (const auto& filter : options.string_filters) if (filter.enabled) steam_.string_filter(matchmaking_, filter.key.c_str(), filter.value.c_str(), filter.comparison);
+    for (const auto& filter : options.numerical_filters) if (filter.enabled) steam_.numerical_filter(matchmaking_, filter.key.c_str(), filter.value, filter.comparison);
+    if (options.use_near) steam_.near_filter(matchmaking_, options.near_key.c_str(), options.near_value);
+    if (!query.mode.empty()) steam_.string_filter(matchmaking_, "Game:mode", query.mode.c_str(), 0);
+    if (!query.state.empty()) steam_.string_filter(matchmaking_, "Game:state", query.state.c_str(), 0);
+    if (!query.difficulty.empty()) steam_.string_filter(matchmaking_, "Game:difficulty", query.difficulty.c_str(), 0);
+    if (!query.campaign.empty()) steam_.string_filter(matchmaking_, "Game:campaign", query.campaign.c_str(), 0);
+    const std::uint64_t call = steam_.request(matchmaking_);
+    if (!call) return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        in_flight_query_ = query;
+        in_flight_call_ = call;
+        started_ms_ = clock_();
+    }
+    current_query_text_ = query.label();
+    steam_.register_result(&callback_, call);
+    return true;
+}
+
+Lobby Controller::read_lobby(int index) {
+    Lobby lobby;
+    lobby.id = steam_.get_lobby(matchmaking_, index);
+    if (!lobby.id) return lobby;
+    lobby.members = steam_.get_members(matchmaking_, lobby.id);
+    lobby.limit = steam_.get_limit(matchmaking_, lobby.id);
+    lobby.server_available = steam_.get_server(matchmaking_, lobby.id, &lobby.server_ip, &lobby.server_port, &lobby.server_id);
+    if (!lobby.server_available) { lobby.server_ip = 0; lobby.server_port = 0; lobby.server_id = 0; }
+    if (lobby.server_ip && lobby.server_port) lobby.server_address_source = ServerAddressSource::Steam;
+    int count = steam_.get_data_count(matchmaking_, lobby.id);
+    if (count < 0) { ++lobby.metadata_errors; return lobby; }
+    if (count > 4096) { ++lobby.metadata_errors; count = 4096; }
+    for (int data_index = 0; data_index < count; ++data_index) {
+        char key[256]{};
+        char value[8192]{};
+        if (steam_.get_data(matchmaking_, lobby.id, data_index, key, sizeof(key), value, sizeof(value))) {
+            key[sizeof(key) - 1] = '\0';
+            value[sizeof(value) - 1] = '\0';
+            lobby.metadata.emplace_back(key, value);
+        } else ++lobby.metadata_errors;
+    }
+    if ((!lobby.server_ip || !lobby.server_port) && parse_ipv4_endpoint(lobby.value("Server:adronline"), lobby.server_ip, lobby.server_port)) {
+        lobby.server_available = true;
+        lobby.server_address_source = ServerAddressSource::LobbyMetadata;
+    }
+    return lobby;
+}
+
+InstallState Controller::determine_install_state(const Lobby& lobby) const {
+    if (campaign_type(lobby) != CampaignType::Addon) return InstallState::Unknown;
+    const auto mission = lobby.value("Game:MissionInfo:MissionFile");
+    const bool local_found = !mission.empty() && installed_maps_.contains(mission);
+    const auto workshop = lobby.value("Game:MissionInfo:workshopid");
+    std::uint64_t id = 0;
+    const auto parsed = std::from_chars(workshop.data(), workshop.data() + workshop.size(), id);
+    void* ugc = nullptr;
+    if (id && parsed.ec == std::errc{} && parsed.ptr == workshop.data() + workshop.size() && steam_.ugc_interface && steam_.item_state) ugc = steam_.ugc_interface();
+    const auto state = ugc ? steam_.item_state(ugc, id) : 0;
+    return install_state_from_evidence(local_found, installed_maps_.complete(), !mission.empty(), ugc != nullptr, state);
+}
+
+void Controller::complete(void* result, bool failed, std::uint64_t call) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!in_flight_call_ || (call && call != in_flight_call_)) return;
+    Batch batch;
+    batch.query = in_flight_query_;
+    batch.timestamp = now_utc();
+    if (failed || !result) {
+        batch.status = "failed";
+        batch.error = "Steam callback failed or search was superseded";
+    } else {
+        batch.status = "success";
+        batch.returned = *static_cast<std::uint32_t*>(result);
+        const unsigned int readable = (std::min)(batch.returned, 1000u);
+        if (readable != batch.returned) batch.error = "Result count exceeded safety limit";
+        for (unsigned int index = 0; index < readable; ++index) {
+            Lobby lobby = read_lobby(static_cast<int>(index));
+            if (lobby.id) batch.lobbies.push_back(std::move(lobby));
+            else batch.error = "At least one lobby ID was unavailable";
+        }
+    }
+    in_flight_call_ = 0;
+    completed_.push_back(std::move(batch));
+}
+
+void Controller::handle_batch(Batch batch) {
+    for (auto& lobby : batch.lobbies) lobby.install_state = determine_install_state(lobby);
+    const bool saved = write_log(batch);
+    ++batches_;
+    if (batch.status == "success") {
+        if (batch.returned >= static_cast<unsigned int>(batch.query.options.result_limit)) ++saturated_;
+        catalog_.merge(batch);
+        planner_.observe(batch);
+        failures_ = 0;
+        has_retry_ = false;
+        if (running_ && saved) status_ = batch.returned >= static_cast<unsigned int>(batch.query.options.result_limit) ? "本批达到上限，可能有遗漏。" : "搜索中。";
+        next_ms_ = clock_() + 1500;
+    } else {
+        if (running_) {
+            retry_query_ = batch.query;
+            has_retry_ = true;
+            failures_ = (std::min)(failures_ + 1, 4u);
+            next_ms_ = clock_() + (std::min)(5000u << (failures_ - 1), 40000u);
+            if (saved) status_ = "搜索失败或被原生大厅打断，稍后重试。";
+        }
+        diagnostic(batch.error);
+    }
+    if (!running_ && saved && !waiting()) status_ = "搜索已停止。";
+}
+
+void Controller::tick() {
+    if (!maps_refreshed_ && installed_maps_.finished()) {
+        catalog_.update_install_states([this](const Lobby& lobby) { return determine_install_state(lobby); });
+        if (debug_logging_ && !catalog_.records().empty()) {
+            Batch refresh;
+            refresh.query.options = options_;
+            refresh.timestamp = now_utc();
+            refresh.status = "install_state_refresh";
+            for (const auto& entry : catalog_.records()) refresh.lobbies.push_back(entry.second.lobby);
+            refresh.returned = static_cast<unsigned int>(refresh.lobbies.size());
+            write_log(refresh);
+        }
+        maps_refreshed_ = true;
+    }
+    std::deque<Batch> ready_batches;
+    std::uint64_t expired_call = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (in_flight_call_ && timed_out(started_ms_, clock_(), 25000)) expired_call = in_flight_call_;
+    }
+    if (expired_call) {
+        steam_.unregister_result(&callback_, expired_call);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (in_flight_call_ == expired_call) {
+            Batch batch;
+            batch.query = in_flight_query_;
+            batch.timestamp = now_utc();
+            batch.status = "timeout";
+            batch.error = "No Steam callback within 25 seconds";
+            in_flight_call_ = 0;
+            completed_.push_back(std::move(batch));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ready_batches.swap(completed_);
+    }
+    for (auto& batch : ready_batches) handle_batch(std::move(batch));
+    if (!running_ || waiting() || clock_() < next_ms_) return;
+    Query next;
+    if (has_retry_) next = retry_query_;
+    else if (!planner_.next(next)) {
+        if (!continuous_) { running_ = false; status_ = "本轮搜索完成。"; return; }
+        planner_.reset(options_);
+        next_ms_ = clock_() + 5000;
+        status_ = "本轮结束，稍后开始下一轮。";
+        return;
+    }
+    if (!issue(next)) {
+        Batch failure;
+        failure.query = next;
+        failure.timestamp = now_utc();
+        failure.status = "failed";
+        failure.error = "Steam refused to start lobby search";
+        handle_batch(std::move(failure));
+    }
+}
+
+Controller& controller() {
+    static Controller instance;
+    return instance;
+}
+
+}
