@@ -2,6 +2,7 @@
 #include "config.h"
 #include "overlay.h"
 #include "steam.h"
+#include "version.h"
 #include <windows.h>
 
 namespace {
@@ -9,7 +10,7 @@ class LobbyScreeningPlugin final : public IL4NPlugin {
 public:
     unsigned int GetInterfaceVersion() override { return 1; }
     const char* GetName() override { return "LobbyScreening"; }
-    const char* GetVersion() override { return "0.4.0"; }
+    const char* GetVersion() override { return lobbyscreening::version; }
     void OnGameLaunch() override {
         std::string error;
         if (!lobbyscreening::ensure_default_config(lobbyscreening::config_directory(), error)) lobbyscreening::diagnostic(error);

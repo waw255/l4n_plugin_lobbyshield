@@ -72,6 +72,7 @@ public:
     bool start(bool continuous, const SearchOptions& options = {});
     void stop();
     void clear_results();
+    void reset_for_config();
     bool set_debug_logging(bool enabled);
     bool debug_logging() const { return debug_logging_; }
     void tick();
@@ -106,6 +107,7 @@ private:
     std::deque<Batch> completed_;
     Query in_flight_query_;
     std::uint64_t in_flight_call_ = 0;
+    bool discard_in_flight_ = false;
     std::uint64_t started_ms_ = 0;
     Planner planner_;
     SearchOptions options_;

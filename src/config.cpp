@@ -32,12 +32,21 @@ bool atomic_write(const std::filesystem::path& path, const std::string& content,
     return true;
 }
 
-bool valid_config(const FilterConfig& config, std::string& error) {
-    if (!valid_search_options(config.search, error)) return false;
+bool valid_config(const FilterConfig& config, std::string& error, bool allow_draft) {
+    auto search = config.search;
+    if (allow_draft) {
+        search.result_limit = (std::clamp)(search.result_limit, 1, 50);
+        search.available_slots = (std::clamp)(search.available_slots, 0, 250);
+        if (search.near_key.empty()) search.use_near = false;
+        for (auto& filter : search.string_filters) if (filter.key.empty()) filter.enabled = false;
+        for (auto& filter : search.numerical_filters) if (filter.key.empty()) filter.enabled = false;
+    }
+    if (!valid_search_options(search, error)) return false;
     const auto& display = config.display;
     if (static_cast<int>(display.campaign_filter) < 0 || static_cast<int>(display.campaign_filter) > 4 ||
         (display.state != "" && display.state != "lobby" && display.state != "playing") ||
-        (display.difficulty != "" && display.difficulty != "easy" && display.difficulty != "normal" && display.difficulty != "hard" && display.difficulty != "impossible") || config.keyword.size() > 255) {
+        (display.difficulty != "" && display.difficulty != "easy" && display.difficulty != "normal" && display.difficulty != "hard" && display.difficulty != "impossible") ||
+        config.keyword.size() > (allow_draft ? 8191u : 255u) || config.keyword.find('\0') != std::string::npos) {
         error = "显示筛选配置无效。"; return false;
     }
     return true;
@@ -57,14 +66,21 @@ bool ensure_default_config(const std::filesystem::path& directory, std::string& 
     return save_filter_config(path, FilterConfig{}, error);
 }
 
-bool save_filter_config(const std::filesystem::path& path, const FilterConfig& config, std::string& error) {
-    if (!valid_config(config, error)) return false;
+bool same_filter_config(const FilterConfig& first, const FilterConfig& second) {
+    return same_search_options(first.search, second.search) && same_search_options(first.display, second.display) &&
+           first.hide_invalid_counts == second.hide_invalid_counts && first.keyword == second.keyword;
+}
+
+bool save_filter_config(const std::filesystem::path& path, const FilterConfig& config, std::string& error, const std::string& source, bool allow_draft) {
+    if (!valid_config(config, error, allow_draft)) return false;
+    if (source.size() > 255 || source.find('\0') != std::string::npos) { error = "配置来源无效。"; return false; }
     const auto& search = config.search;
     std::ostringstream output;
     output << "version 1\nmode " << std::quoted(search.mode) << "\nstate " << std::quoted(search.state)
            << "\ndifficulty " << std::quoted(search.difficulty) << "\ndistance " << search.distance
            << "\nresult_limit " << search.result_limit << "\navailable_slots " << search.available_slots
            << "\nnear " << search.use_near << ' ' << std::quoted(search.near_key) << ' ' << search.near_value << '\n';
+    if (!source.empty()) output << "source_config " << std::quoted(source) << '\n';
     for (const auto& filter : search.string_filters)
         output << "string " << filter.enabled << ' ' << filter.comparison << ' ' << std::quoted(filter.key) << ' ' << std::quoted(filter.value) << '\n';
     for (const auto& filter : search.numerical_filters)
@@ -75,13 +91,15 @@ bool save_filter_config(const std::filesystem::path& path, const FilterConfig& c
     return atomic_write(path, output.str(), error);
 }
 
-bool load_filter_config(const std::filesystem::path& path, FilterConfig& config, std::string& error) {
+bool load_filter_config(const std::filesystem::path& path, FilterConfig& config, std::string& error, std::string* source, bool allow_draft) {
+    error.clear();
     std::error_code filesystem_error;
     const auto length = std::filesystem::file_size(path, filesystem_error);
     if (filesystem_error || length > 256 * 1024) { error = "配置文件不存在或过大。"; return false; }
     std::ifstream input(path, std::ios::binary);
     if (!input) { error = "无法打开配置文件。"; return false; }
     FilterConfig loaded;
+    std::string loaded_source;
     std::string line;
     bool version_seen = false;
     while (std::getline(input, line)) {
@@ -89,6 +107,7 @@ bool load_filter_config(const std::filesystem::path& path, FilterConfig& config,
         std::string key;
         if (!(value >> key) || key[0] == '#') continue;
         if (key == "version") { int version = 0; value >> version; version_seen = version == 1; }
+        else if (key == "source_config") value >> std::quoted(loaded_source);
         else if (key == "mode") value >> std::quoted(loaded.search.mode);
         else if (key == "state") value >> std::quoted(loaded.search.state);
         else if (key == "difficulty") value >> std::quoted(loaded.search.difficulty);
@@ -112,8 +131,9 @@ bool load_filter_config(const std::filesystem::path& path, FilterConfig& config,
         else continue;
         if (value.fail()) { error = "配置文件格式无效。"; return false; }
     }
-    if (!version_seen || !valid_config(loaded, error)) { if (error.empty()) error = "配置文件版本不支持。"; return false; }
+    if (!version_seen || loaded_source.size() > 255 || loaded_source.find('\0') != std::string::npos || !valid_config(loaded, error, allow_draft)) { if (error.empty()) error = "配置文件版本或来源不支持。"; return false; }
     config = std::move(loaded);
+    if (source) *source = std::move(loaded_source);
     error.clear();
     return true;
 }
@@ -164,6 +184,49 @@ WindowGeometry fit_window_geometry(const WindowGeometry& requested, float width,
         result.maximized = false;
     }
     return result;
+}
+
+bool valid_hotkey(const Hotkey& hotkey) {
+    if (hotkey.key < 1 || hotkey.key > 254) return false;
+    switch (hotkey.key) {
+    case VK_ESCAPE: case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU: case VK_LWIN: case VK_RWIN:
+    case VK_PROCESSKEY: case VK_PACKET:
+    case VK_LBUTTON: case VK_RBUTTON: case VK_MBUTTON: case VK_XBUTTON1: case VK_XBUTTON2:
+        return false;
+    default: break;
+    }
+    return !(hotkey.alt && (hotkey.key == VK_F4 || hotkey.key == VK_TAB));
+}
+
+bool save_app_settings(const std::filesystem::path& path, const AppSettings& settings) {
+    if (!valid_hotkey(settings.hotkey)) return false;
+    std::ostringstream output;
+    output << "version 1\nhotkey " << settings.hotkey.key << ' ' << settings.hotkey.control << ' '
+           << settings.hotkey.alt << ' ' << settings.hotkey.shift << "\nshow_debug " << settings.show_debug << '\n';
+    std::string error;
+    return atomic_write(path, output.str(), error);
+}
+
+bool load_app_settings(const std::filesystem::path& path, AppSettings& settings) {
+    std::ifstream input(path);
+    AppSettings loaded;
+    std::string line;
+    bool version_seen = false, hotkey_seen = false;
+    while (std::getline(input, line)) {
+        std::istringstream value(line);
+        std::string key;
+        if (!(value >> key)) continue;
+        if (key == "version") { int version = 0; value >> version; version_seen = version == 1; }
+        else if (key == "hotkey") { value >> loaded.hotkey.key >> loaded.hotkey.control >> loaded.hotkey.alt >> loaded.hotkey.shift; hotkey_seen = true; }
+        else if (key == "show_debug") value >> loaded.show_debug;
+        else continue;
+        if (value.fail()) return false;
+    }
+    if (!version_seen || !hotkey_seen || !valid_hotkey(loaded.hotkey)) return false;
+    settings = loaded;
+    return true;
 }
 
 }
