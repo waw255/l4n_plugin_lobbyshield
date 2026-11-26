@@ -20,6 +20,9 @@ struct StringFilter {
     std::string key;
     std::string value;
     int comparison = 0;
+    bool operator==(const StringFilter& other) const {
+        return enabled == other.enabled && key == other.key && value == other.value && comparison == other.comparison;
+    }
 };
 
 struct NumericalFilter {
@@ -27,6 +30,9 @@ struct NumericalFilter {
     std::string key;
     int value = 0;
     int comparison = 0;
+    bool operator==(const NumericalFilter& other) const {
+        return enabled == other.enabled && key == other.key && value == other.value && comparison == other.comparison;
+    }
 };
 
 struct SearchOptions {
@@ -128,6 +134,7 @@ std::string ip_text(std::uint32_t address);
 bool parse_ipv4_endpoint(const std::string& text, std::uint32_t& address, std::uint16_t& port);
 std::wstring lobby_join_url(std::uint64_t id);
 bool valid_search_options(const SearchOptions& options, std::string& error);
+bool same_search_options(const SearchOptions& first, const SearchOptions& second);
 bool matches_display(const Lobby& lobby, const SearchOptions& options, bool hide_invalid_counts, const std::string& text);
 std::string campaign_name(const Lobby& lobby);
 CampaignType campaign_type(const Lobby& lobby);
@@ -135,7 +142,7 @@ InstallState install_state_from_evidence(bool local_found, bool scan_complete, b
 
 class HotkeyEdge {
 public:
-    bool update(bool focused, bool shift_down, bool key_down, bool window_message);
+    bool update(bool focused, bool modifiers_match, bool key_down, bool window_message);
 private:
     bool held_ = false;
 };

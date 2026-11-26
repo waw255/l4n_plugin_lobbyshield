@@ -252,8 +252,8 @@ bool timed_out(std::uint64_t started_ms, std::uint64_t now_ms, std::uint64_t lim
     return now_ms >= started_ms && now_ms - started_ms >= limit_ms;
 }
 
-bool HotkeyEdge::update(bool focused, bool shift_down, bool key_down, bool window_message) {
-    const bool active = (focused && shift_down && key_down) || window_message;
+bool HotkeyEdge::update(bool focused, bool modifiers_match, bool key_down, bool window_message) {
+    const bool active = (focused && modifiers_match && key_down) || window_message;
     const bool pressed = active && !held_;
     held_ = active;
     return pressed;
@@ -295,14 +295,22 @@ bool valid_search_options(const SearchOptions& options, std::string& error) {
     if (options.distance < 0 || options.distance > 3) { error = "距离必须为 0 至 3。"; return false; }
     if (options.result_limit < 1 || options.result_limit > 50) { error = "每批结果上限必须为 1 至 50。"; return false; }
     if (options.available_slots < 0 || options.available_slots > 250) { error = "空位数量必须为 0 至 250。"; return false; }
-    const auto valid_key = [](const std::string& value) { return !value.empty() && value.size() < 256; };
+    const auto valid_key = [](const std::string& value) { return !value.empty() && value.size() < 256 && value.find('\0') == std::string::npos; };
     const auto valid_comparison = [](int value) { return value >= -2 && value <= 3; };
     if (options.string_filters.size() > 32 || options.numerical_filters.size() > 32) { error = "每类比较条件最多 32 条。"; return false; }
-    for (const auto& filter : options.string_filters) if ((filter.enabled && !valid_key(filter.key)) || filter.key.size() >= 256 || !valid_comparison(filter.comparison) || filter.value.size() >= 8192) { error = "字符串条件的字段、值或比较方式无效。"; return false; }
+    for (const auto& filter : options.string_filters) if ((filter.enabled && !valid_key(filter.key)) || filter.key.size() >= 256 || !valid_comparison(filter.comparison) || filter.value.size() >= 8192 || filter.value.find('\0') != std::string::npos) { error = "字符串条件的字段、值或比较方式无效。"; return false; }
     for (const auto& filter : options.numerical_filters) if ((filter.enabled && !valid_key(filter.key)) || filter.key.size() >= 256 || !valid_comparison(filter.comparison)) { error = "数字条件的字段或比较方式无效。"; return false; }
     if (options.use_near && !valid_key(options.near_key)) { error = "接近值排序的字段无效。"; return false; }
     error.clear();
     return true;
+}
+
+bool same_search_options(const SearchOptions& first, const SearchOptions& second) {
+    return first.mode == second.mode && first.state == second.state && first.difficulty == second.difficulty &&
+           first.campaign_filter == second.campaign_filter && first.distance == second.distance &&
+           first.result_limit == second.result_limit && first.available_slots == second.available_slots &&
+           first.string_filters == second.string_filters && first.numerical_filters == second.numerical_filters &&
+           first.use_near == second.use_near && first.near_key == second.near_key && first.near_value == second.near_value;
 }
 
 std::string campaign_name(const Lobby& lobby) {

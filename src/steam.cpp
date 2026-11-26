@@ -185,7 +185,25 @@ void Controller::stop() {
     diagnostic("Search stopped");
 }
 
-void Controller::clear_results() { catalog_.clear(); }
+void Controller::clear_results() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    catalog_.clear();
+    completed_.clear();
+    discard_in_flight_ = in_flight_call_ != 0;
+}
+
+void Controller::reset_for_config() {
+    stop();
+    clear_results();
+    planner_ = Planner{};
+    options_ = SearchOptions{};
+    continuous_ = false;
+    batches_ = 0;
+    saturated_ = 0;
+    failures_ = 0;
+    next_ms_ = 0;
+    current_query_text_.clear();
+}
 
 bool Controller::waiting() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -211,6 +229,7 @@ bool Controller::issue(const Query& query) {
         std::lock_guard<std::mutex> lock(mutex_);
         in_flight_query_ = query;
         in_flight_call_ = call;
+        discard_in_flight_ = false;
         started_ms_ = clock_();
     }
     current_query_text_ = query.label();
@@ -265,7 +284,10 @@ void Controller::complete(void* result, bool failed, std::uint64_t call) {
     Batch batch;
     batch.query = in_flight_query_;
     batch.timestamp = now_utc();
-    if (failed || !result) {
+    if (discard_in_flight_) {
+        batch.status = "discarded";
+        discard_in_flight_ = false;
+    } else if (failed || !result) {
         batch.status = "failed";
         batch.error = "Steam callback failed or search was superseded";
     } else {
@@ -284,6 +306,10 @@ void Controller::complete(void* result, bool failed, std::uint64_t call) {
 }
 
 void Controller::handle_batch(Batch batch) {
+    if (batch.status == "discarded") {
+        if (!running_) status_ = "搜索已停止。";
+        return;
+    }
     for (auto& lobby : batch.lobbies) lobby.install_state = determine_install_state(lobby);
     const bool saved = write_log(batch);
     ++batches_;
@@ -335,8 +361,9 @@ void Controller::tick() {
             Batch batch;
             batch.query = in_flight_query_;
             batch.timestamp = now_utc();
-            batch.status = "timeout";
-            batch.error = "No Steam callback within 25 seconds";
+            batch.status = discard_in_flight_ ? "discarded" : "timeout";
+            if (!discard_in_flight_) batch.error = "No Steam callback within 25 seconds";
+            discard_in_flight_ = false;
             in_flight_call_ = 0;
             completed_.push_back(std::move(batch));
         }

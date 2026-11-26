@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LobbyScreening LANGUAGES CXX)
+project(LobbyScreening VERSION 0.1 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "LobbyScreening requires 32-bit MSVC on Windows")
@@ -19,6 +19,7 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+configure_file(src/version.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/version.h" @ONLY)
 add_compile_options(/W4 /utf-8 /EHsc)
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 
@@ -33,7 +34,7 @@ add_library(lobby_core STATIC src/core.cpp src/config.cpp src/installed_maps.cpp
 target_include_directories(lobby_core PUBLIC src)
 
 add_library(LobbyScreening SHARED
-    src/plugin.cpp src/steam.cpp src/overlay.cpp
+    src/plugin.cpp src/steam.cpp src/overlay.cpp src/game_ui.cpp src/ime.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -41,7 +42,7 @@ add_library(LobbyScreening SHARED
     ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx9.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp)
-target_include_directories(LobbyScreening PRIVATE src ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_include_directories(LobbyScreening PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated" ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 target_link_libraries(LobbyScreening PRIVATE lobby_core d3d9 user32 gdi32 shell32 dwmapi imm32)
 set_target_properties(LobbyScreening PROPERTIES PREFIX "" OUTPUT_NAME "LobbyScreening")
 
@@ -54,8 +55,13 @@ add_executable(config_tests tests/config_tests.cpp)
 target_link_libraries(config_tests PRIVATE lobby_core)
 target_compile_options(config_tests PRIVATE /UNDEBUG)
 add_test(NAME config_tests COMMAND config_tests)
+add_executable(ime_tests tests/ime_tests.cpp src/ime.cpp)
+target_include_directories(ime_tests PRIVATE src)
+target_link_libraries(ime_tests PRIVATE imm32 user32)
+target_compile_options(ime_tests PRIVATE /UNDEBUG)
+add_test(NAME ime_tests COMMAND ime_tests)
 add_executable(load_test tests/load_test.cpp)
-target_include_directories(load_test PRIVATE src)
+target_include_directories(load_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 add_test(NAME load_test COMMAND load_test $<TARGET_FILE:LobbyScreening>)
 add_library(fake_steam SHARED tests/fake_steam.cpp)
 target_include_directories(fake_steam PRIVATE src)
@@ -67,8 +73,23 @@ set_target_properties(steam_integration PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${C
 add_test(NAME steam_integration COMMAND steam_integration $<TARGET_FILE:fake_steam>)
 add_executable(d3d_host tests/d3d_host.cpp)
 target_include_directories(d3d_host PRIVATE src)
-target_link_libraries(d3d_host PRIVATE d3d9 user32)
+target_link_libraries(d3d_host PRIVATE lobby_core d3d9 user32 imm32)
 add_library(fake_inputsystem SHARED tests/fake_inputsystem.cpp)
 set_target_properties(fake_inputsystem PROPERTIES OUTPUT_NAME inputsystem RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake_inputsystem")
-add_test(NAME d3d_host COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem>)
+add_library(fake_vstdlib SHARED tests/fake_vstdlib.cpp)
+set_target_properties(fake_vstdlib PROPERTIES OUTPUT_NAME vstdlib RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake_vstdlib")
+add_executable(console_tests tests/console_tests.cpp src/game_ui.cpp)
+target_include_directories(console_tests PRIVATE src)
+target_compile_options(console_tests PRIVATE /UNDEBUG)
+add_test(NAME console_tests COMMAND console_tests $<TARGET_FILE:fake_vstdlib> normal)
+add_test(NAME console_conflict COMMAND console_tests $<TARGET_FILE:fake_vstdlib> conflict)
+add_test(NAME d3d_host COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib>)
+add_test(NAME ime_integration COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --ime)
+add_test(NAME ime_integration_ansi COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --ime-ansi)
+add_test(NAME controls_ui COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --controls)
+add_test(NAME hotkey_restart COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --hotkey-restart)
+add_test(NAME maximize_restore COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --maximize-restore)
+add_test(NAME layout_ui COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --layout-check $<TARGET_FILE:fake_steam>)
+add_test(NAME profile_ui COMMAND d3d_host $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --profiles $<TARGET_FILE:fake_steam>)
 set_tests_properties(d3d_host PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(ime_integration ime_integration_ansi controls_ui hotkey_restart maximize_restore layout_ui profile_ui PROPERTIES SKIP_RETURN_CODE 77)

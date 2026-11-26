@@ -1,4 +1,5 @@
 #include "l4n_plugin.h"
+#include "version.h"
 #include <cstdio>
 #include <cstring>
 #include <windows.h>
@@ -11,7 +12,8 @@ int wmain(int argc, wchar_t** argv) {
     auto factory = reinterpret_cast<Factory>(GetProcAddress(module, "GetL4NPluginInstance"));
     if (!factory) return 4;
     IL4NPlugin* plugin = factory();
-    if (!plugin || plugin->GetInterfaceVersion() != 1 || std::strcmp(plugin->GetName(), "LobbyScreening") != 0) return 5;
+    if (!plugin || plugin->GetInterfaceVersion() != 1 || std::strcmp(plugin->GetName(), "LobbyScreening") != 0 ||
+        std::strcmp(plugin->GetVersion(), lobbyscreening::version) != 0) return 5;
     std::printf("L4N factory loaded: %s v%s\n", plugin->GetName(), plugin->GetVersion());
     FreeLibrary(module);
     return 0;

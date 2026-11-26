@@ -1,10 +1,13 @@
 #include "steam.h"
+#include "config.h"
+#include <array>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <windows.h>
 
 namespace {
@@ -30,7 +33,10 @@ int wmain(int argc, wchar_t** argv) {
     auto checked = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamCheckedRequests"));
     auto filters_ok = reinterpret_cast<bool (__cdecl*)()>(GetProcAddress(steam, "FakeSteamFiltersOk"));
     auto requests = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamRequests"));
-    assert(pump && fail && checked && filters_ok && requests);
+    auto set_scenario = reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(steam, "FakeSteamSetScenario"));
+    auto has_string = reinterpret_cast<bool (__cdecl*)(const char*, const char*, int)>(GetProcAddress(steam, "FakeSteamHasString"));
+    auto has_number = reinterpret_cast<bool (__cdecl*)(const char*, int, int)>(GetProcAddress(steam, "FakeSteamHasNumber"));
+    assert(pump && fail && checked && filters_ok && requests && set_scenario && has_string && has_number);
     lobbyscreening::Controller controller(clock_now);
     const auto sessions = std::filesystem::path(lobbyscreening::data_directory()) / L"sessions";
     const auto files_before = directory_contents(sessions);
@@ -108,6 +114,99 @@ int wmain(int argc, wchar_t** argv) {
     assert(contents.find("disabled_number") == std::string::npos);
     log.close();
     std::filesystem::remove(log_path);
+
+    set_scenario(1);
+    lobbyscreening::SearchOptions fixture;
+    fixture.mode = "coop";
+    fixture.state = "lobby";
+    fixture.difficulty = "normal";
+    const std::array<int, 6> comparisons = {-2, -1, 0, 1, 2, 3};
+    const std::array<std::set<std::uint64_t>, 6> string_results = {{{1001, 1002, 1003}, {1001}, {1002, 1003}, {1004}, {1002, 1003, 1004}, {1001, 1004}}};
+    const std::array<std::set<std::uint64_t>, 6> number_results = {{{1001, 1002}, {1001}, {1002}, {1003, 1004}, {1002, 1003, 1004}, {1001, 1003, 1004}}};
+    for (std::size_t index = 0; index < comparisons.size(); ++index) {
+        for (bool numeric : {false, true}) {
+            controller.reset_for_config();
+            auto filtered = fixture;
+            if (numeric) filtered.numerical_filters = {{true, "case_count", 2, comparisons[index]}, {false, "disabled_number", 8, 0}};
+            else filtered.string_filters = {{true, "case_tag", "beta", comparisons[index]}, {false, "disabled_string", "bad", 0}};
+            assert(controller.start(false, filtered));
+            controller.tick();
+            assert(controller.waiting());
+            if (numeric) {
+                assert(has_number("case_count", 2, comparisons[index]));
+                assert(!has_number("disabled_number", 8, 0));
+            } else {
+                assert(has_string("case_tag", "beta", comparisons[index]));
+                assert(!has_string("disabled_string", "bad", 0));
+            }
+            pump();
+            controller.tick();
+            std::set<std::uint64_t> actual;
+            for (const auto& entry : controller.catalog().records()) actual.insert(entry.first);
+            assert(actual == (numeric ? number_results[index] : string_results[index]));
+        }
+    }
+
+    const auto configs = std::filesystem::temp_directory_path() / (L"LobbyScreeningSwitch-" + std::to_wstring(GetCurrentProcessId()));
+    const auto first_path = configs / L"first.cfg";
+    const auto second_path = configs / L"second.cfg";
+    lobbyscreening::FilterConfig first_config, second_config, loaded;
+    first_config.search = fixture;
+    first_config.search.string_filters = {{true, "case_tag", "alpha", 0}};
+    first_config.search.numerical_filters = {{true, "case_count", 2, -2}};
+    second_config.search = fixture;
+    second_config.search.string_filters = {{true, "case_tag", "beta", 0}, {false, "disabled_string", "bad", 0}};
+    second_config.search.numerical_filters = {{true, "case_count", 3, 2}};
+    std::string error;
+    assert(lobbyscreening::save_filter_config(first_path, first_config, error));
+    assert(lobbyscreening::save_filter_config(second_path, second_config, error));
+    assert(lobbyscreening::load_filter_config(first_path, loaded, error));
+    controller.reset_for_config();
+    assert(controller.start(true, loaded.search));
+    controller.tick();
+    pump();
+    controller.tick();
+    assert(controller.catalog().records().size() == 1 && controller.catalog().records().count(1001) == 1);
+    fake_time += 2000;
+    controller.tick();
+    assert(controller.waiting());
+    assert(lobbyscreening::load_filter_config(second_path, loaded, error));
+    assert(lobbyscreening::same_filter_config(loaded, second_config));
+    controller.reset_for_config();
+    assert(!controller.running() && controller.waiting() && controller.catalog().records().empty());
+    pump();
+    controller.tick();
+    assert(!controller.waiting() && controller.catalog().records().empty() && controller.batches() == 0);
+    assert(controller.start(false, loaded.search));
+    controller.tick();
+    assert(has_string("case_tag", "beta", 0) && has_number("case_count", 3, 2));
+    assert(!has_string("case_tag", "alpha", 0) && !has_string("disabled_string", "bad", 0));
+    pump();
+    controller.tick();
+    assert(controller.catalog().records().size() == 1 && controller.catalog().records().count(1003) == 1);
+    fake_time += 2000;
+    controller.tick();
+    assert(controller.waiting());
+    pump();
+    assert(!controller.waiting());
+    controller.reset_for_config();
+    controller.tick();
+    assert(controller.catalog().records().empty() && controller.batches() == 0);
+
+    assert(controller.start(true, first_config.search));
+    controller.tick();
+    pump();
+    controller.tick();
+    fake_time += 2000;
+    controller.tick();
+    assert(controller.waiting());
+    controller.clear_results();
+    pump();
+    controller.tick();
+    assert(controller.catalog().records().empty());
+    controller.reset_for_config();
+    if (controller.waiting()) { pump(); controller.tick(); }
+    std::filesystem::remove_all(configs);
     FreeLibrary(steam);
-    std::cout << "Steam filter, stop and logging integration passed\n";
+    std::cout << "Steam filters, configuration switching and logging integration passed\n";
 }

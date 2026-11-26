@@ -1,2 +1,12 @@
-build/
-backups/
+/build/
+/out/
+/backups/
+/.vs/
+__pycache__/
+*.py[cod]
+*.pdb
+*.obj
+*.user
+*.suo
+*.jsonl
+*.mdmp

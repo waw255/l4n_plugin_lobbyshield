@@ -30,6 +30,31 @@ int main() {
     assert(save_filter_config(path, original, error));
     FilterConfig loaded;
     assert(load_filter_config(path, loaded, error));
+    assert(same_filter_config(original, loaded));
+    const auto last_path = directory / L"cfg" / L"last.cfg";
+    std::string source;
+    assert(save_filter_config(last_path, original, error, "test.cfg", true));
+    FilterConfig remembered;
+    assert(load_filter_config(last_path, remembered, error, &source, true));
+    assert(source == "test.cfg" && same_filter_config(original, remembered));
+    assert(save_filter_config(last_path, original, error, {}, true));
+    assert(load_filter_config(last_path, remembered, error, &source, true));
+    assert(source.empty() && same_filter_config(original, remembered));
+    FilterConfig draft = original;
+    draft.search.string_filters.push_back({});
+    draft.search.result_limit = 0;
+    assert(!save_filter_config(directory / L"invalid-draft.cfg", draft, error));
+    assert(save_filter_config(last_path, draft, error, {}, true));
+    assert(!load_filter_config(last_path, remembered, error));
+    assert(load_filter_config(last_path, remembered, error, &source, true));
+    assert(source.empty() && same_filter_config(draft, remembered));
+    loaded.search.string_filters[0].value = "other";
+    assert(!same_filter_config(original, loaded));
+    loaded.search.string_filters[0].value = original.search.string_filters[0].value;
+    loaded.keyword = "different";
+    assert(!same_filter_config(original, loaded));
+    loaded.keyword = original.keyword;
+    assert(same_filter_config(original, loaded));
     assert(loaded.search.mode == "coop" && loaded.search.state == "playing");
     assert(loaded.search.string_filters.size() == 2 && loaded.search.string_filters[0].value == "地图\"\\A");
     assert(!loaded.search.string_filters[1].enabled && loaded.search.string_filters[1].key.empty());
@@ -55,6 +80,13 @@ int main() {
     }
     assert(!load_filter_config(directory / L"bad.cfg", loaded, error));
     assert(loaded.keyword == "战役");
+    FilterConfig replacement;
+    replacement.search.numerical_filters = {{true, "count", 2, 1}};
+    const auto replacement_path = directory / L"replacement.cfg";
+    assert(save_filter_config(replacement_path, replacement, error));
+    assert(load_filter_config(replacement_path, loaded, error));
+    assert(same_filter_config(replacement, loaded));
+    assert(loaded.search.string_filters.empty() && loaded.keyword.empty() && !loaded.search.use_near);
     WindowGeometry geometry{100, 50, 900, 600, false};
     assert(save_window_geometry(directory / L"window.cfg", geometry));
     WindowGeometry saved;
@@ -66,6 +98,22 @@ int main() {
     assert(offscreen.x >= 0 && offscreen.x + offscreen.width <= 1920 && !offscreen.maximized);
     const auto smaller = fit_window_geometry({0, 0, 1900, 1000, false}, 800, 600);
     assert(smaller.width <= 800 && smaller.height <= 600);
+    AppSettings settings;
+    assert(valid_hotkey(settings.hotkey) && settings.hotkey.key == VK_F10 && settings.hotkey.shift && !settings.show_debug);
+    settings.hotkey = {VK_F8, true, false, true};
+    settings.show_debug = true;
+    const auto settings_path = directory / L"settings.cfg";
+    assert(save_app_settings(settings_path, settings));
+    AppSettings loaded_settings;
+    assert(load_app_settings(settings_path, loaded_settings));
+    assert(loaded_settings.hotkey.key == VK_F8 && loaded_settings.hotkey.control && loaded_settings.hotkey.shift && loaded_settings.show_debug);
+    settings.hotkey = {VK_ESCAPE, false, false, false};
+    assert(!save_app_settings(settings_path, settings));
+    settings.hotkey = {VK_F4, false, true, false};
+    assert(!valid_hotkey(settings.hotkey));
+    assert(load_app_settings(settings_path, loaded_settings) && loaded_settings.hotkey.key == VK_F8);
+    { std::ofstream invalid_settings(settings_path); invalid_settings << "version 1\nhotkey 27 0 0 0\nshow_debug 1\n"; }
+    assert(!load_app_settings(settings_path, loaded_settings) && loaded_settings.hotkey.key == VK_F8);
     std::filesystem::remove_all(directory);
     std::cout << "Configuration and window geometry passed\n";
 }
