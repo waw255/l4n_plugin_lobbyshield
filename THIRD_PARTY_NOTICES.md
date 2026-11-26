@@ -1,4 +1,13 @@
-# Dear ImGui
+# Third-party notices
+
+## L4N plugin interface
+
+`src/l4n_plugin.h` contains interface declarations adapted from the header
+distributed with L4N. The available L4N package does not include a license for
+that header; confirm its redistribution terms with the L4N author before
+publishing it. The L4N package itself is not included in this repository.
+
+## Dear ImGui
 
 The MIT License (MIT)
 

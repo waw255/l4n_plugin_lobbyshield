@@ -1,0 +1,5 @@
+#pragma once
+
+namespace lobbyscreening {
+inline constexpr char version[] = "v@PROJECT_VERSION@";
+}

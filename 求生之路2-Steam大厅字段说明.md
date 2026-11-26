@@ -189,7 +189,7 @@
 | `display_filter` | 导出显示列表时使用的本地筛选条件。 |
 | `key_bytes_hex`、`value_bytes_hex` | 遇到非 UTF-8 文本时保留的原始字节。 |
 
-旧版记录可能已随旧目录更名到 `..\LobbyScreening\sessions`，也可能仍在 `..\LobbyShield\sessions` 或 `%LOCALAPPDATA%\LobbyShield\sessions`。记录可能包含大厅 ID 或服务器地址，分享前请先检查。
+旧版记录可能仍在旧版 `LobbyShield` 目录。记录可能包含大厅 ID 或服务器地址，分享前请先检查。
 
 ## 参考资料
 

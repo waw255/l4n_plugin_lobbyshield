@@ -63,6 +63,11 @@ int wmain(int argc, wchar_t** argv) {
     assert(!valid_search_options(constrained, validation_error));
     constrained.near_key = "rank";
     assert(valid_search_options(constrained, validation_error));
+    constrained.string_filters = {{true, std::string("bad\0key", 7), "value", 0}};
+    assert(!valid_search_options(constrained, validation_error));
+    constrained.string_filters = {{true, "key", std::string("bad\0value", 9), 0}};
+    assert(!valid_search_options(constrained, validation_error));
+    constrained.string_filters.clear();
     Lobby display_lobby;
     display_lobby.metadata = {{"Game:campaign", "L4D2C13"}, {"Game:state", "finale"}, {"Game:difficulty", "hard"}, {"Members:numPlayers", "99"}, {"Members:numSlots", "8"}};
     SearchOptions display;
