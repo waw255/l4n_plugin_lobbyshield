@@ -1,0 +1,1193 @@
+#include "plugin/l4n_plugin.h"
+#include "storage/config.h"
+#include "server/server_group.h"
+#include "game/native_lobby.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <d3d9.h>
+#include <imm.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+#include <utility>
+#include <windows.h>
+
+int forwarded_mouse_down = 0;
+int forwarded_mouse_up = 0;
+
+namespace {
+lobbyscreening::GameConnectionSnapshot fixture_game;
+void (__cdecl* fixture_room)(bool,bool) = nullptr;
+int fixture_starts=0,fixture_cancels=0,fixture_disconnects=0;
+int fixture_start_failures=0;
+lobbyscreening::NativeFailure fixture_failure=lobbyscreening::NativeFailure::Retry;
+bool fixture_silent_start=false;
+bool fixture_sampling_gap=false;
+bool fixture_packets=true;
+bool fixture_hold_search_failure=false;
+int fixture_samples=0;
+std::vector<std::uint64_t> fixture_start_times;
+}
+extern "C" __declspec(dllexport) const lobbyscreening::GameConnectionSnapshot* __cdecl HostingFixtureSample() {
+    ++fixture_samples;
+    if(fixture_packets) ++fixture_game.received_bytes;
+    if(fixture_sampling_gap) {
+        static lobbyscreening::GameConnectionSnapshot missing;
+        missing=fixture_game; missing.available=missing.native_available=false; return &missing;
+    }
+    return &fixture_game;
+}
+extern "C" __declspec(dllexport) bool __cdecl HostingFixtureDisconnect() {
+    ++fixture_disconnects; fixture_game={}; fixture_game.available=fixture_game.native_available=true;
+    fixture_game.signon=0; if(fixture_room) fixture_room(false,true); return true;
+}
+extern "C" __declspec(dllexport) void __cdecl HostingFixtureExecute(const lobbyscreening::NativeLobbyRequest* request,lobbyscreening::NativeLobbyResult* result) {
+    using namespace lobbyscreening;
+    result->action=request->action;
+    if(request->action==NativeLobbyAction::Create) {
+        fixture_game.available=fixture_game.native_available=true; fixture_game.native_host=true;
+        fixture_game.native_state=2; fixture_game.native_session=1234;
+        fixture_game.identity.native_lobby=109775241300000123ULL; fixture_game.signon=0;
+        fixture_game.native_gameplay=request->profile;
+        if(fixture_room) fixture_room(true,true);
+    } else if(request->action==NativeLobbyAction::Update) fixture_game.native_gameplay=request->profile;
+    else if(request->action==NativeLobbyAction::Start || request->action==NativeLobbyAction::GroupStart) {
+        ++fixture_starts; fixture_start_times.push_back(GetTickCount64());
+        if(fixture_start_failures>0) {
+            --fixture_start_failures; result->failure=fixture_failure;
+            result->error="fixture native start rejected before session read"; return;
+        }
+        if(!fixture_silent_start) fixture_game.native_state=3;
+    } else if(request->action==NativeLobbyAction::Cancel) {
+        ++fixture_cancels; fixture_game.native_state=2; fixture_game.signon=0; fixture_game.identity.channel=0;
+        if(!fixture_hold_search_failure) fixture_game.native_search_failed=false;
+    } else if(request->action==NativeLobbyAction::Leave) HostingFixtureDisconnect();
+    result->success=true; result->session=fixture_game.native_session;
+    if(request->action==NativeLobbyAction::Update) result->gameplay=fixture_game.native_gameplay;
+}
+
+LRESULT CALLBACK test_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_LBUTTONDOWN) ++forwarded_mouse_down;
+    if (message == WM_LBUTTONUP) ++forwarded_mouse_up;
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+LRESULT CALLBACK test_ansi_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    return DefWindowProcA(window, message, wparam, lparam);
+}
+
+bool capture_pixels(IDirect3DDevice9* device, std::vector<std::uint32_t>& pixels, UINT& width, UINT& height) {
+    IDirect3DSurface9* target = nullptr;
+    IDirect3DSurface9* copy = nullptr;
+    if (FAILED(device->GetRenderTarget(0, &target))) return false;
+    D3DSURFACE_DESC description{};
+    const bool created = SUCCEEDED(target->GetDesc(&description)) &&
+        SUCCEEDED(device->CreateOffscreenPlainSurface(description.Width, description.Height, description.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)) &&
+        SUCCEEDED(device->GetRenderTargetData(target, copy));
+    target->Release();
+    if (!created) { if (copy) copy->Release(); return false; }
+    D3DLOCKED_RECT locked{};
+    if (FAILED(copy->LockRect(&locked, nullptr, D3DLOCK_READONLY))) { copy->Release(); return false; }
+    width = description.Width;
+    height = description.Height;
+    pixels.resize(static_cast<std::size_t>(width) * height);
+    for (UINT row = 0; row < height; ++row)
+        std::memcpy(pixels.data() + static_cast<std::size_t>(row) * width,
+                    static_cast<const char*>(locked.pBits) + row * locked.Pitch, width * sizeof(std::uint32_t));
+    copy->UnlockRect();
+    copy->Release();
+    return true;
+}
+
+bool save_capture(const std::filesystem::path& path, const std::vector<std::uint32_t>& pixels, UINT width, UINT height) {
+    BITMAPFILEHEADER header{};
+    BITMAPINFOHEADER info{};
+    header.bfType = 0x4d42;
+    header.bfOffBits = sizeof(header) + sizeof(info);
+    header.bfSize = header.bfOffBits + width * height * 4;
+    info.biSize = sizeof(info);
+    info.biWidth = static_cast<LONG>(width);
+    info.biHeight = static_cast<LONG>(height);
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    info.biCompression = BI_RGB;
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    output.write(reinterpret_cast<const char*>(&info), sizeof(info));
+    for (UINT row = height; row > 0; --row)
+        output.write(reinterpret_cast<const char*>(pixels.data() + static_cast<std::size_t>(row - 1) * width), width * sizeof(std::uint32_t));
+    return static_cast<bool>(output);
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 4 && argc != 5 && argc != 6 && argc != 7) return 1;
+    const bool ansi_window = argc == 5 && std::wstring(argv[4]) == L"--ime-ansi";
+    const bool ime_test = ansi_window || (argc == 5 && std::wstring(argv[4]) == L"--ime");
+    const bool controls_test = argc == 5 && std::wstring(argv[4]) == L"--controls";
+    const bool hotkey_restart_test = argc == 5 && std::wstring(argv[4]) == L"--hotkey-restart";
+    const bool maximize_test = argc == 5 && std::wstring(argv[4]) == L"--maximize-restore";
+    const bool profile_test = argc == 6 && std::wstring(argv[4]) == L"--profiles";
+    const bool layout_test = argc == 6 && std::wstring(argv[4]) == L"--layout-check";
+    const bool matching_test = (argc == 6 || argc == 7) && std::wstring(argv[4]) == L"--matching-check";
+    const bool hosting_test = argc == 6 && std::wstring(argv[4]) == L"--hosting-check";
+    const bool compact_preview = argc == 6 && std::wstring(argv[4]) == L"--compact-preview";
+    const bool matching_preview = argc == 6 && std::wstring(argv[4]) == L"--matching-preview";
+    const bool group_preview = argc == 6 && std::wstring(argv[4]) == L"--group-preview";
+    const bool group_test = argc == 6 && std::wstring(argv[4]) == L"--group-check";
+    const bool settings_preview = argc == 6 && std::wstring(argv[4]) == L"--settings-preview";
+    HMODULE input_module = LoadLibraryW(argv[2]);
+    if (!input_module) return 20;
+    auto input_enabled = reinterpret_cast<bool (__cdecl*)()>(GetProcAddress(input_module, "FakeInputEnabled"));
+    auto input_changes = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(input_module, "FakeInputChanges"));
+    if (!input_enabled || !input_changes) return 21;
+    HMODULE cvar_module = LoadLibraryW(argv[3]);
+    if (!cvar_module) return 29;
+    auto set_mode = reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(cvar_module, "FakeSetMode"));
+    auto dispatches = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(cvar_module, "FakeDispatches"));
+    auto arguments_valid = reinterpret_cast<bool (__cdecl*)()>(GetProcAddress(cvar_module, "FakeArgumentsValid"));
+    auto dispatch_thread = reinterpret_cast<DWORD (__cdecl*)()>(GetProcAddress(cvar_module, "FakeDispatchThread"));
+    if (!set_mode || !dispatches || !arguments_valid || !dispatch_thread) return 30;
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, temp)) return 2;
+    const auto test_directory = std::filesystem::path(temp) /
+        (L"LobbyScreeningD3D-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const auto plugin_directory = test_directory / L"neko" / L"plugins";
+    const auto local_appdata = test_directory / L"localappdata";
+    std::filesystem::create_directories(plugin_directory);
+    std::filesystem::create_directories(local_appdata);
+    const auto config_directory = plugin_directory / L"LobbyScreening" / L"user" / L"screening";
+    const auto local_directory = plugin_directory / L"LobbyScreening" / L"local";
+    const auto log_directory = plugin_directory / L"LobbyScreening" / L"log";
+    const auto alpha_path = config_directory / L"Alpha.json";
+    const auto beta_path = config_directory / L"Beta.json";
+    const auto last_path = config_directory / L"last.json";
+    lobbyscreening::MatchProfile matching_conditions;
+    lobbyscreening::FilterConfig channel_conditions;
+    if (matching_test) {
+        auto& search = matching_conditions.search;
+        search.difficulty = "hard";
+        search.state = "lobby";
+        search.distance = 3; search.result_limit = 37; search.available_slots = 2;
+        search.string_filters = {{true, "match_only", "yes", 0}, {false, "disabled_match", "no", 0}};
+        search.numerical_filters = {{true, "match_number", 8, -2}, {false, "disabled_match_number", 999, 0}};
+        search.use_near = true; search.near_key = "match_rank"; search.near_value = 42;
+        channel_conditions.search.mode = "versus";
+        channel_conditions.search.distance = 0; channel_conditions.search.result_limit = 11; channel_conditions.search.available_slots = 3;
+        channel_conditions.search.string_filters = {{true, "channel_only", "yes", 0}};
+        std::string error;
+        if (!lobbyscreening::save_match_profile(plugin_directory / L"LobbyScreening" / L"user" / L"matching" / L"last.json", matching_conditions, error) ||
+            !lobbyscreening::save_filter_config(last_path, channel_conditions, error)) return 178;
+    }
+    if (profile_test) {
+        lobbyscreening::FilterConfig alpha, beta;
+        beta.display.campaign_filter = lobbyscreening::CampaignFilter::Addon;
+        std::string error;
+        if (!lobbyscreening::save_filter_config(alpha_path, alpha, error) ||
+            !lobbyscreening::save_filter_config(beta_path, beta, error) ||
+            !lobbyscreening::save_filter_config(last_path, alpha, error, "Alpha.json", true)) return 54;
+    }
+    if (hotkey_restart_test) {
+        lobbyscreening::AppSettings custom;
+        custom.hotkey = {VK_F8, true, false, false};
+        custom.show_debug = true;
+        if (!lobbyscreening::save_app_settings(local_directory / L"settings.json", custom)) return 90;
+    }
+    if(group_test || hosting_test) {
+        lobbyscreening::AppSettings paged; paged.list_page_size=3;
+        if(!lobbyscreening::save_app_settings(local_directory/L"settings.json",paged)) return 206;
+    }
+    if (maximize_test) {
+        const lobbyscreening::WindowGeometry geometry{180, 90, 1000, 620, false};
+        if (!lobbyscreening::save_window_geometry(local_directory / L"window.json", geometry)) return 121;
+    }
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", local_appdata.c_str())) return 3;
+    const auto plugin_path = plugin_directory / L"LobbyScreening.dll";
+    std::filesystem::copy_file(argv[1], plugin_path);
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    HWND window = nullptr;
+    if (ansi_window) {
+        WNDCLASSA window_class{};
+        window_class.lpfnWndProc = test_ansi_window_proc;
+        window_class.hInstance = instance;
+        window_class.lpszClassName = "LobbyScreeningAnsiTestWindow";
+        if (!RegisterClassA(&window_class)) return 4;
+        window = CreateWindowA(window_class.lpszClassName, "LobbyScreening offline test", WS_OVERLAPPEDWINDOW,
+                               0, 0, 1296, 759, nullptr, nullptr, instance, nullptr);
+    } else {
+        WNDCLASSW window_class{};
+        window_class.lpfnWndProc = test_window_proc;
+        window_class.hInstance = instance;
+        window_class.lpszClassName = L"LobbyScreeningTestWindow";
+        if (!RegisterClassW(&window_class)) return 4;
+        window = CreateWindowW(window_class.lpszClassName, L"LobbyScreening offline test", WS_OVERLAPPEDWINDOW,
+                               0, 0, argc >= 5 && !compact_preview ? 1296 : 640, argc >= 5 && !compact_preview ? 759 : 480, nullptr, nullptr, instance, nullptr);
+    }
+    if (!window) return 5;
+    IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d) return 77;
+    D3DPRESENT_PARAMETERS parameters{};
+    parameters.Windowed = TRUE;
+    parameters.SwapEffect = D3DSWAPEFFECT_COPY;
+    parameters.hDeviceWindow = window;
+    parameters.BackBufferWidth = argc >= 5 && !compact_preview ? 1280 : 640;
+    parameters.BackBufferHeight = argc >= 5 && !compact_preview ? 720 : 480;
+    parameters.BackBufferFormat = D3DFMT_UNKNOWN;
+    IDirect3DDevice9* device = nullptr;
+    if (FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                 D3DCREATE_SOFTWARE_VERTEXPROCESSING, &parameters, &device))) return 77;
+    HMODULE module = LoadLibraryW(plugin_path.c_str());
+    if (!module) return 6;
+    using Factory = IL4NPlugin* (__cdecl*)();
+    auto factory = reinterpret_cast<Factory>(GetProcAddress(module, "GetL4NPluginInstance"));
+    if (!factory) return 7;
+    factory()->OnD3DDeviceCreated(device, false);
+    if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return 8;
+    BYTE keys[256]{};
+    BYTE saved[256]{};
+    GetKeyboardState(saved);
+    std::copy(std::begin(saved), std::end(saved), std::begin(keys));
+    keys[VK_SHIFT] = hotkey_restart_test ? 0 : 0x80;
+    keys[VK_CONTROL] = hotkey_restart_test ? 0x80 : 0;
+    const auto toggle = [&]() {
+        SetKeyboardState(keys);
+        const WPARAM key = hotkey_restart_test ? VK_F8 : VK_F10;
+        SendMessageW(window, WM_KEYDOWN, key, 1);
+        SetKeyboardState(saved);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+        SendMessageW(window, WM_KEYUP, key, 0);
+        return SUCCEEDED(device->Present(nullptr, nullptr, nullptr, nullptr));
+    };
+    const auto pump = [&]() {
+        MSG message{};
+        while (PeekMessageW(&message, window, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    };
+    const auto click = [&](int x_position, int y_position) {
+        const LPARAM position = MAKELPARAM(x_position, y_position);
+        SendMessageW(window, WM_MOUSEMOVE, 0, position);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+        SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, position);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+        SendMessageW(window, WM_LBUTTONUP, 0, position);
+        // Render once after the release has activated the widget. Background
+        // controllers run at the start of a frame, rather than twice per frame.
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+        return SUCCEEDED(device->Present(nullptr, nullptr, nullptr, nullptr));
+    };
+    const auto fail_view=[&](int code) {
+        std::vector<std::uint32_t> pixels; UINT width=0,height=0;
+        if(capture_pixels(device,pixels,width,height)) save_capture(L"d3d-ui-failure-"+std::to_wstring(code)+L".bmp",pixels,width,height);
+        std::fprintf(stderr,"D3D UI check failed: %d\n",code); return code;
+    };
+    // The DLL and test host link separate core state. Flush through the normal
+    // Windows end-session checkpoint before inspecting files from the host.
+    // Timing and coalescing are tested independently with a fake clock and a
+    // real background worker in storage_tests.
+    const auto checkpoint_load_filter_config=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_filter_config(std::forward<decltype(args)>(args)...);
+    };
+    const auto checkpoint_load_match_profile=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_match_profile(std::forward<decltype(args)>(args)...);
+    };
+    const auto checkpoint_load_host_profile=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_host_profile(std::forward<decltype(args)>(args)...);
+    };
+    const auto checkpoint_load_app_settings=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_app_settings(std::forward<decltype(args)>(args)...);
+    };
+    const auto checkpoint_load_window_geometry=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_window_geometry(std::forward<decltype(args)>(args)...);
+    };
+    const auto checkpoint_load_group_servers=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_group_servers(std::forward<decltype(args)>(args)...);
+    };
+    const auto checkpoint_load_group_filters=[&](auto&&... args) {
+        SendMessageW(window,WM_QUERYENDSESSION,0,0);
+        return lobbyscreening::load_group_filters(std::forward<decltype(args)>(args)...);
+    };
+    if (!toggle()) return fail_view(9);
+    if (dispatches() != 0 || !input_enabled() || input_changes() != 0) return fail_view(22);
+    pump();
+    if (dispatches() != 1 || !arguments_valid() || dispatch_thread() != GetCurrentThreadId()) return fail_view(31);
+    if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(32);
+    if (hosting_test) {
+        HMODULE steam=LoadLibraryW(argv[5]); if(!steam) return fail_view(220);
+        fixture_room=reinterpret_cast<void (__cdecl*)(bool,bool)>(GetProcAddress(steam,"FakeSteamNativeRoom"));
+        auto steam_pump=reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam,"FakeSteamPump"));
+        auto servers_pump=reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam,"FakeServersPump"));
+        auto control=reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(module,"HostingFixtureControl"));
+        auto inspect=reinterpret_cast<unsigned (__cdecl*)()>(GetProcAddress(module,"HostingFixtureInspect"));
+        auto queue=reinterpret_cast<std::uint64_t (__cdecl*)(int)>(GetProcAddress(module,"HostingFixtureQueue"));
+        if(!fixture_room || !steam_pump || !servers_pump || !control || !inspect || !queue) return fail_view(221);
+        const auto frames=[&](int count) {
+            for(int i=0;i<count;++i) { pump(); steam_pump(); servers_pump(); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return false; Sleep(20); }
+            return true;
+        };
+        control(1); if(!frames(15) || (inspect()&77)!=77 || queue(5)!=500000) return fail_view(222); // Main + room + host + rendered room; no layout drift.
+        control(4); if(!frames(5) || !(inspect()&128)) return fail_view(223);
+        fixture_game.native_host=false; fixture_game.native_session=2345; fixture_room(true,false);
+        if(!frames(8) || (inspect()&12)!=4 || !(inspect()&64) || !(inspect()&128)) return fail_view(224);
+        fixture_game.native_host=true; fixture_game.native_session=3456; fixture_room(true,true);
+        if(!frames(8) || !(inspect()&8) || !(inspect()&128)) return fail_view(225);
+        control(2); if(!frames(65) || !(inspect()&16) || fixture_starts!=1) return fail_view(226); // Native search stays unbounded.
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(12) || (inspect()&16) || !(inspect()&1) || !fixture_cancels || fixture_disconnects) return fail_view(227);
+        fixture_game.native_gameplay->server_type="group";
+        control(5); if(!frames(60)) return fail_view(233);
+        control(2); if(!frames(8) || !(inspect()&16) || queue(1)<=3 || queue(1)!=queue(2)) return fail_view(233); // All pages, not just the three visible rows.
+        const auto first_target=queue(0),frozen_count=queue(2);
+        control(6); // A refresh/clear on the other page cannot change this run's frozen rows.
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::Skip));
+        if(!frames(65) || !(inspect()&16) || queue(0)==first_target || queue(2)!=frozen_count) return fail_view(234);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(12) || (inspect()&16) || !(inspect()&1)) return fail_view(235);
+        // Native handover has no cancellable search and no owned transport yet.
+        // Pause after bounded waiting instead of repeatedly sending Cancel.
+        fixture_game.native_gameplay->server_type="official"; if(!frames(8)) return fail_view(236);
+        control(2); if(!frames(8) || !(inspect()&16)) return fail_view(236);
+        fixture_room(true,false); // Steam and native disagree about permission.
+        const auto cancels_before_permission=fixture_cancels;
+        if(!frames(8) || !(inspect()&256) || fixture_cancels!=cancels_before_permission || fixture_disconnects) return fail_view(239);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::DisconnectAndStop));
+        if(!frames(8) || !(inspect()&256) || fixture_cancels!=cancels_before_permission || fixture_disconnects) return fail_view(250); // Disallowed actions are rejected by the controller too.
+        fixture_room(true,true);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
+        fixture_game.native_state=2; if(!frames(8)) return fail_view(239);
+        control(2); if(!frames(8) || !(inspect()&16)) return fail_view(236);
+        fixture_game.native_state=4; if(!frames(8)) return fail_view(236);
+        const auto cancels_before_handover=fixture_cancels;
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(265) || !(inspect()&256) || fixture_cancels!=cancels_before_handover) return fail_view(237);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
+        if(!frames(8) || (inspect()&16) || !(inspect()&1) || fixture_game.native_state!=4) return fail_view(238);
+        fixture_game.native_state=2;
+        fixture_game.native_gameplay->server_type="local"; if(!frames(8)) return fail_view(228);
+        control(3); control(2); if(!frames(8) || !(inspect()&16)) return fail_view(228);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelPlugin));
+        if(!frames(8) || (inspect()&16) || !(inspect()&1) || fixture_disconnects) return fail_view(229);
+        const auto menus_before_local=dispatches();
+        fixture_game.native_game_started=true; fixture_game.native_state=7;
+        fixture_game.signon=6; fixture_game.loopback=true; fixture_game.background=false;
+        fixture_game.identity.channel=5678; fixture_game.identity.created=1.; fixture_game.identity.server={0x7f000001,27015};
+        fixture_game.map="maps/c1m1_hotel.bsp";
+        if(!frames(85) || (inspect()&16) || !(inspect()&1) || dispatches()<menus_before_local+3 || fixture_disconnects) return fail_view(265); // A cancelled task can finish loading; the remaining main window still releases the mouse after native UI settles.
+        fixture_game.native_game_started=false; fixture_game.signon=0; fixture_game.identity.channel=0;
+        fixture_game.loopback=false; fixture_game.map.clear();
+        fixture_game.native_state=2; if(!frames(8)) return fail_view(230);
+        control(2); if(!frames(8)) return fail_view(230);
+        fixture_game.native_game_started=true; fixture_game.native_state=7;
+        fixture_game.signon=6; fixture_game.loopback=true; fixture_game.background=false;
+        fixture_game.identity.channel=5678; fixture_game.identity.created=2.; fixture_game.identity.server={0x7f000001,27015};
+        fixture_game.map="maps/c1m1_hotel.bsp";
+        if(!frames(18) || (inspect()&19) || !(inspect()&32)) return fail_view(231); // Local skips quality; all windows close.
+        control(10); if(!frames(15) || !(inspect()&1)) return fail_view(232); // Success close must not repeat on reopen.
+        HostingFixtureDisconnect(); if(!frames(15)) return fail_view(240);
+        control(1); if(!frames(15)) return fail_view(240);
+        fixture_game.native_gameplay->server_type="group"; control(3); control(5);
+        if(!frames(60)) return fail_view(240);
+        const auto play_target=[&]() {
+            const auto key=queue(0); if(!key) return false;
+            fixture_game.native_game_started=true; fixture_game.native_state=7; fixture_game.signon=6;
+            fixture_game.loopback=fixture_game.background=false; fixture_game.identity.channel=5678;
+            fixture_game.identity.created+=1.;
+            fixture_game.identity.server={static_cast<std::uint32_t>(key>>16),static_cast<std::uint16_t>(key)};
+            fixture_game.map="maps/c1m1_hotel.bsp"; fixture_game.ping_ms=40.; fixture_game.loss=.01; fixture_game.choke=.01;
+            return frames(12) && (inspect()&16);
+        };
+        control(2); if(!frames(8) || !play_target()) return fail_view(240);
+        if(queue(5)!=500000) return fail_view(259); // Hundreds of repaints must not rewrite the divider ratio.
+        control(7); if(!frames(8) || (inspect()&512)) return fail_view(260); // Narrow main footer wraps above its clipped body.
+        control(10); if(!frames(8) || !(inspect()&2) || (inspect()&512)) return fail_view(261); // Same actions fit the compact footer.
+        control(10); control(8); if(!frames(8) || (inspect()&512)) return fail_view(262);
+        const auto disconnects_before_stop=fixture_disconnects;
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
+        if(!frames(8) || (inspect()&16) || !(inspect()&1) || fixture_disconnects!=disconnects_before_stop || !fixture_game.identity.channel) return fail_view(241);
+        fixture_game.native_game_started=false; fixture_game.native_state=2; fixture_game.signon=0;
+        fixture_game.identity.channel=0; fixture_game.map.clear(); if(!frames(8)) return fail_view(242);
+        control(2); if(!frames(8) || !play_target()) return fail_view(242);
+        const auto switched_target=queue(0);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::Switch));
+        if(!frames(145) || !(inspect()&16) || queue(0)==switched_target || fixture_disconnects!=disconnects_before_stop+1 || !(inspect()&1)) return fail_view(243);
+        if(!play_target()) return fail_view(244);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::DisconnectAndStop));
+        if(!frames(15) || (inspect()&16) || !(inspect()&1) || fixture_game.identity.channel || fixture_disconnects!=disconnects_before_stop+2) return fail_view(245);
+        control(1); if(!frames(15)) return fail_view(246);
+        fixture_game.native_gameplay->server_type="group"; control(3); if(!frames(8)) return fail_view(246);
+        control(2); if(!frames(8) || !play_target()) return fail_view(246);
+        fixture_game.identity.server.ip^=1; fixture_game.identity.created+=1.; // Same lobby, unrelated target.
+        if(!frames(8) || !(inspect()&256) || fixture_disconnects!=disconnects_before_stop+2) return fail_view(248);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
+        if(!frames(8) || (inspect()&16) || !fixture_game.identity.channel) return fail_view(248);
+        fixture_game.native_game_started=false; fixture_game.native_state=2; fixture_game.signon=0;
+        fixture_game.identity.channel=0; fixture_game.map.clear(); if(!frames(8)) return fail_view(249);
+        control(2); if(!frames(8) || !play_target()) return fail_view(249);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::Close));
+        if(!frames(8) || (inspect()&19) || !fixture_game.identity.channel || fixture_disconnects!=disconnects_before_stop+2) return fail_view(247);
+        control(10); // User reopens the plugin; inactive background work is intentionally slow.
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(251);
+        control(1); if(!frames(15) || !fixture_game.native_gameplay) return fail_view(251);
+        fixture_game.native_gameplay->server_type="local"; if(!frames(8)) return fail_view(251);
+        const auto retry_base=fixture_starts;
+        fixture_start_failures=2; fixture_start_times.clear(); control(2);
+        if(!frames(130) || !(inspect()&16) || fixture_starts!=retry_base+3 || fixture_start_times.size()!=3) return fail_view(252);
+        if(fixture_start_times[1]-fixture_start_times[0]<1000 || fixture_start_times[2]-fixture_start_times[1]<1000) return fail_view(253);
+        const auto deadline_before=queue(3);
+        HostingFixtureDisconnect(); // A failed local launch must rebuild and retry within its original deadline.
+        if(!frames(145) || !(inspect()&16) || fixture_starts!=retry_base+4 || queue(3)>=deadline_before-2000) return fail_view(254);
+        const auto before_gap=queue(3); fixture_sampling_gap=true;
+        if(!frames(160) || !(inspect()&16) || (inspect()&256)) return fail_view(263); // A blocking map-load sampling gap holds effects without making a permanent ownership decision.
+        fixture_sampling_gap=false;
+        if(!frames(8) || !(inspect()&16) || (inspect()&256) || queue(3)>=before_gap-3000) return fail_view(264); // Resume only from fresh evidence, preserving the deadline.
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelPlugin)); if(!frames(8)) return fail_view(255);
+        fixture_game.native_state=2; fixture_game.native_gameplay->server_type="official";
+        fixture_start_failures=1; fixture_failure=lobbyscreening::NativeFailure::Unavailable;
+        if(!frames(8)) return fail_view(255); control(2);
+        if(!frames(15) || (inspect()&16) || !(inspect()&1)) return fail_view(256); // Early session=0 failures must terminate, not disappear.
+        fixture_failure=lobbyscreening::NativeFailure::Retry;
+        fixture_silent_start=true; control(2); const auto silent_starts=fixture_starts;
+        if(!frames(225) || !(inspect()&256) || fixture_starts!=silent_starts+1) return fail_view(257); // No duplicate Start while native acceptance is unknown.
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
+        if(!frames(8) || (inspect()&16)) return fail_view(258);
+        // An explicit no-server failure must recover even if the transient
+        // search state was never sampled, with no endpoint or network reply.
+        for(bool finite:{false,true}) {
+            HostingFixtureDisconnect(); if(!frames(12)) return fail_view(286);
+            control(1); if(!frames(15)) return fail_view(286);
+            fixture_game.native_gameplay->server_type=finite?"group":"dedicated";
+            control(finite?11:12); fixture_silent_start=true;
+            if(!frames(8)) return fail_view(286);
+            control(2); if(!frames(8) || !(inspect()&16)) return fail_view(287);
+            const auto old_target=queue(0);
+            const auto starts_before_failure=fixture_starts,cancels_before_failure=fixture_cancels;
+            fixture_hold_search_failure=true; fixture_game.native_search_failed=true;
+            if(!frames(8) || !(inspect()&8192) || (inspect()&1024) || fixture_starts!=starts_before_failure || fixture_cancels<=cancels_before_failure) return fail_view(288);
+            control(10); if(!frames(8) || !(inspect()&2) || !(inspect()&8192)) return fail_view(289);
+            fixture_hold_search_failure=false; fixture_game.native_search_failed=false; fixture_silent_start=false;
+            if(!frames(85) || !(inspect()&16) || (inspect()&(8192|1024)) || fixture_starts!=starts_before_failure+1 || (finite && queue(0)==old_target)) return fail_view(290);
+            control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+            if(!frames(15) || (inspect()&16)) return fail_view(291);
+        }
+        // Admission is earlier than a playable map. Exercise the real overlay
+        // controller and both footers with addresses that have not replied yet,
+        // then a reply, loading, and each connection-preserving/destructive action.
+        fixture_silent_start=false;
+        using Action=lobbyscreening::HostTaskAction;
+        const auto mask=[](std::initializer_list<Action> actions) {
+            unsigned value=0; for(auto action:actions) value|=1u<<static_cast<unsigned>(action); return value;
+        };
+        for(int variant=0;variant<5;++variant) {
+            HostingFixtureDisconnect(); fixture_packets=false; if(!frames(12)) return fail_view(270);
+            control(1); if(!frames(15)) return fail_view(270);
+            const bool local=variant==1,finite=variant>=3;
+            fixture_game.native_gameplay->server_type=variant==0?"official":local?"local":variant==4?"group":"dedicated";
+            control(13); control(finite?11:12); if(!frames(8)) return fail_view(270);
+            control(2); if(!frames(8) || !(inspect()&16)) return fail_view(271);
+            auto target=queue(0); if(!target) target=(static_cast<std::uint64_t>(0x7f00000a)<<16)|27015;
+            fixture_game.identity.channel=7000+variant; fixture_game.identity.created=10.+variant;
+            fixture_game.identity.server={static_cast<std::uint32_t>(target>>16),static_cast<std::uint16_t>(target)};
+            fixture_game.native_game_started=true; fixture_game.native_state=5;
+            fixture_game.signon=1; fixture_game.loopback=local; fixture_game.received_bytes=0;
+            fixture_game.map.clear(); fixture_game.ping_ms=20;
+            const auto waiting=local?mask({Action::CancelPlugin}):finite?mask({Action::CancelSearch,Action::Skip}):mask({Action::CancelSearch});
+            if(!frames(8) || (inspect()&(1024|2048|4096)) || queue(6)!=waiting) return fail_view(272); // Address + cached ping + Start still waits.
+            fixture_packets=true;
+            if(!frames(8) || (inspect()&2048)) return fail_view(273);
+            if(!local && (!(inspect()&1024) || !(inspect()&4096))) return fail_view(274); // Map-less response already admits.
+            if(local && (inspect()&1024)) return fail_view(275);
+            fixture_game.signon=2;
+            const auto admitted=local?mask({Action::Close,Action::CancelPlugin}):variant==0?
+                mask({Action::Close,Action::DisconnectAndStop,Action::StopOnly}):
+                mask({Action::Close,Action::Switch,Action::DisconnectAndStop,Action::StopOnly});
+            if(!frames(8) || !(inspect()&1024) || !(inspect()&4096) || (inspect()&2048) || queue(6)!=admitted) return fail_view(276);
+            fixture_sampling_gap=true;
+            if(!frames(30) || !(inspect()&1024) || queue(6)!=admitted) return fail_view(277);
+            fixture_sampling_gap=false;
+            control(10); if(!frames(8) || !(inspect()&2) || queue(6)!=admitted || (inspect()&512)) return fail_view(278);
+            control(10); if(!frames(8) || queue(6)!=admitted || (inspect()&512)) return fail_view(279);
+            const auto disconnects=fixture_disconnects;
+            const auto action=variant==0?Action::StopOnly:local?Action::CancelPlugin:variant==2?Action::DisconnectAndStop:variant==3?Action::Switch:Action::Close;
+            control(100+static_cast<int>(action));
+            if(variant==3) {
+                if(!frames(145) || !(inspect()&16) || (inspect()&1024) || queue(0)==target || fixture_disconnects!=disconnects+1 || queue(6)!=waiting) return fail_view(280);
+                control(100+static_cast<int>(Action::CancelSearch)); if(!frames(12) || (inspect()&16)) return fail_view(281);
+            } else if(variant==2) {
+                if(!frames(15) || (inspect()&16) || fixture_disconnects!=disconnects+1 || fixture_game.identity.channel || !(inspect()&1)) return fail_view(282);
+            } else {
+                if(!frames(8) || (inspect()&16) || fixture_disconnects!=disconnects || !fixture_game.identity.channel) return fail_view(283);
+                if(variant==4) { if(inspect()&3) return fail_view(284); control(10); if(!frames(8)) return fail_view(284); }
+                else if(!(inspect()&1)) return fail_view(285);
+            }
+        }
+        // Start remembers the complete accepted profile, not the draft from
+        // creation or later settings edits. Reload the files to model a restart.
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(292);
+        control(1); if(!frames(15)) return fail_view(292);
+        fixture_game.native_gameplay->mode="realism"; fixture_game.native_gameplay->difficulty="hard";
+        fixture_game.native_gameplay->host_campaign="L4D2C3"; fixture_game.native_gameplay->chapter=2;
+        fixture_game.native_gameplay->server_type="local";
+        control(13); if(!frames(8)) return fail_view(292);
+        control(2); if(!frames(8) || !(inspect()&16)) return fail_view(292);
+        const auto default_directory=plugin_directory/L"LobbyScreening"/L"local";
+        lobbyscreening::HostProfile remembered_host;
+        std::string remembered_error;
+        if(!checkpoint_load_host_profile(default_directory/L"hosting-default.json",remembered_host,remembered_error) ||
+           remembered_host.mode!="realism" || remembered_host.difficulty!="hard" || remembered_host.host_campaign!="L4D2C3" ||
+           remembered_host.chapter!=2 || remembered_host.server_type!="local" || !remembered_host.observe_quality || remembered_host.auto_close) return fail_view(293);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelPlugin)); if(!frames(8)) return fail_view(293);
+        fixture_game.native_state=2; if(!frames(8)) return fail_view(293);
+        control(16); if(!frames(12)) return fail_view(293); // An accepted settings edit only changes last.json.
+        lobbyscreening::HostProfile draft_host;
+        if(!checkpoint_load_host_profile(plugin_directory/L"LobbyScreening"/L"user"/L"hosting"/L"last.json",draft_host,remembered_error) || draft_host.host_campaign!="L4D2C4") return fail_view(294);
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(294);
+        control(15); control(14); if(!frames(15) || !fixture_game.native_gameplay ||
+           fixture_game.native_gameplay->host_campaign!="L4D2C3" || fixture_game.native_gameplay->difficulty!="hard" ||
+           fixture_game.native_gameplay->chapter!=2 || fixture_game.native_gameplay->server_type!="local") return fail_view(295);
+        // Loading a matching default must not share the hosting snapshot.
+        lobbyscreening::MatchProfile remembered_match; remembered_match.search.mode="versus";
+        remembered_match.search.available_slots=3; remembered_match.campaigns={"L4D2C2"}; remembered_match.auto_join=true;
+        if(!lobbyscreening::save_match_profile(default_directory/L"matching-default.json",remembered_match,remembered_error)) return fail_view(296);
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(296);
+        control(15); control(17); if(!frames(8)) return fail_view(296);
+        lobbyscreening::MatchProfile loaded_default;
+        if(!checkpoint_load_match_profile(plugin_directory/L"LobbyScreening"/L"user"/L"matching"/L"last.json",loaded_default,remembered_error) ||
+           loaded_default.campaigns!=remembered_match.campaigns || !loaded_default.auto_join ||
+           !lobbyscreening::same_search_options(loaded_default.search,remembered_match.search)) return fail_view(296);
+        // An idle hidden plugin does not render ImGui or resume native work.
+        // Sample only every two seconds, while retaining the open hotkey.
+        if(inspect()&1) control(10);
+        if(!frames(12)) return fail_view(297);
+        const auto idle_samples=fixture_samples,idle_starts=fixture_starts,idle_cancels=fixture_cancels,idle_disconnects=fixture_disconnects,idle_menus=dispatches();
+        if(!frames(35) || fixture_samples!=idle_samples) return fail_view(297);
+        if(!frames(90) || fixture_samples<=idle_samples || fixture_samples>idle_samples+2 ||
+           fixture_starts!=idle_starts || fixture_cancels!=idle_cancels || fixture_disconnects!=idle_disconnects ||
+           dispatches()!=idle_menus || (inspect()&3)) return fail_view(298);
+        device->Release(); d3d->Release(); DestroyWindow(window);
+        std::error_code cleanup; std::filesystem::remove_all(test_directory,cleanup);
+        return 0;
+    }
+    if (matching_test) {
+        HMODULE steam = LoadLibraryW(argv[5]);
+        if (!steam) return fail_view(149);
+        auto set_scenario = reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(steam, "FakeSteamSetScenario"));
+        auto steam_pump = reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam, "FakeSteamPump"));
+        auto requests = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamRequests"));
+        auto last_distance = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamLastDistance"));
+        auto last_limit = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamLastResultLimit"));
+        auto last_slots = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamLastSlots"));
+        auto last_near = reinterpret_cast<bool (__cdecl*)(const char*, int)>(GetProcAddress(steam, "FakeSteamLastNear"));
+        auto has_string = reinterpret_cast<bool (__cdecl*)(const char*, const char*, int)>(GetProcAddress(steam, "FakeSteamHasString"));
+        auto has_number = reinterpret_cast<bool (__cdecl*)(const char*, int, int)>(GetProcAddress(steam, "FakeSteamHasNumber"));
+        if (!set_scenario || !steam_pump || !requests || !last_distance || !last_limit || !last_slots || !last_near || !has_string || !has_number) return fail_view(150);
+        set_scenario(2);
+        const auto fail_ui = [&](int code) {
+            std::vector<std::uint32_t> pixels;
+            UINT width = 0, height = 0;
+            if (capture_pixels(device, pixels, width, height)) save_capture(L"matching-ui-failure.bmp", pixels, width, height);
+            std::fprintf(stderr, "Matching UI check failed: %d\n", code);
+            return code;
+        };
+        const auto match_directory = plugin_directory / L"LobbyScreening" / L"user" / L"matching";
+        const auto host_directory = plugin_directory / L"LobbyScreening" / L"user" / L"hosting";
+        const auto persist_maps = [&](const wchar_t* name, const std::vector<std::string>& expected) {
+            if (!click(110, 584)) return false;
+            for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+            for (const wchar_t character : std::wstring(name)) SendMessageW(window, WM_CHAR, character, 0);
+            if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+            SendMessageW(window, WM_KEYDOWN, VK_RETURN, 1);
+            if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+            SendMessageW(window, WM_KEYUP, VK_RETURN, 0);
+            if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+            lobbyscreening::MatchProfile profile;
+            std::string error;
+            return checkpoint_load_match_profile(match_directory / (std::wstring(name) + L".json"), profile, error) && profile.campaigns == expected &&
+                lobbyscreening::same_search_options(profile.search, matching_conditions.search);
+        };
+        if (!click(35, 100)) return fail_ui(151);
+        // Edit a newly added field in the matching page, then verify it through
+        // saves, reloads and the actual fake Steam request below.
+        if (!click(1100, 136)) return fail_ui(184);
+        BYTE edit_keys[256]{};
+        if (!GetKeyboardState(edit_keys)) return fail_ui(184);
+        const BYTE previous_control = edit_keys[VK_CONTROL];
+        edit_keys[VK_CONTROL] = 0x80;
+        SetKeyboardState(edit_keys);
+        SendMessageW(window, WM_KEYDOWN, VK_CONTROL, 1);
+        SendMessageW(window, WM_KEYDOWN, 'A', 1);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(184);
+        SendMessageW(window, WM_KEYUP, 'A', 0);
+        SendMessageW(window, WM_KEYUP, VK_CONTROL, 0);
+        edit_keys[VK_CONTROL] = previous_control;
+        SetKeyboardState(edit_keys);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(184);
+        SendMessageW(window, WM_CHAR, L'2', 0);
+        SendMessageW(window, WM_CHAR, L'9', 0);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(184);
+        matching_conditions.search.result_limit = 29;
+        // Verify each cell and the checkbox through persisted selection, rather
+        // than only checking the screenshot or the final number of rows.
+        if (!click(180, 208) || !persist_maps(L"ByTitle", {"L4D2C1"})) return fail_ui(173);
+        if (!click(335, 208) || !persist_maps(L"ByVersion", {})) return fail_ui(174);
+        if (!click(400, 208) || !persist_maps(L"ByAuthor", {"L4D2C1"})) return fail_ui(175);
+        if (!click(105, 208) || !persist_maps(L"ByCheckbox", {})) return fail_ui(176);
+        if (!click(475, 208) || !persist_maps(L"ByWhitespace", {"L4D2C1"})) return fail_ui(177);
+        if (!click(180, 227)) return fail_ui(151);
+        if (!click(110, 584)) return fail_ui(162); // Save only matching conditions.
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(162);
+
+        for (wchar_t character : std::wstring(L"MatchTest")) SendMessageW(window, WM_CHAR, character, 0);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(164);
+        SendMessageW(window, WM_KEYDOWN, VK_RETURN, 1);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(165);
+        SendMessageW(window, WM_KEYUP, VK_RETURN, 0);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(165);
+        lobbyscreening::MatchProfile saved_match;
+        std::string profile_error;
+        if (!checkpoint_load_match_profile(match_directory / L"MatchTest.json", saved_match, profile_error) || saved_match.campaigns.size() != 2) return fail_ui(165);
+        if (!lobbyscreening::same_search_options(saved_match.search, matching_conditions.search)) return fail_ui(179);
+        if (std::filesystem::exists(host_directory / L"MatchTest.json")) return fail_ui(166);
+        if (!click(180, 120) || !click(150, 584)) return fail_ui(167); // Clear all maps, then reload the saved two.
+        if (!click(155, 345)) return fail_ui(168); // Direct creation persists default gameplay immediately, with no confirmation page.
+        lobbyscreening::HostProfile direct_host;
+        if (!checkpoint_load_host_profile(host_directory / L"last.json", direct_host, profile_error) || direct_host.host_campaign != "L4D2C1") return fail_ui(168);
+        pump();
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(168); // Unsupported offline engine reports failure safely.
+        if (!click(110, 412)) return fail_ui(168);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(168);
+
+        for (wchar_t character : std::wstring(L"HostTest")) SendMessageW(window, WM_CHAR, character, 0);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(169);
+        SendMessageW(window, WM_KEYDOWN, VK_RETURN, 1);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(170);
+        SendMessageW(window, WM_KEYUP, VK_RETURN, 0);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(170);
+        lobbyscreening::HostProfile saved_host;
+        if (!checkpoint_load_host_profile(host_directory / L"HostTest.json", saved_host, profile_error) || saved_host.host_campaign != "L4D2C1") return fail_ui(170);
+        saved_host.host_campaign = "L4D2C3";
+        if (!lobbyscreening::save_host_profile(host_directory / L"HostTest.json", saved_host, profile_error)) return fail_ui(170);
+        if (!click(150, 412)) return fail_ui(170); // Loading a host profile dispatches Create immediately.
+        if (!checkpoint_load_host_profile(host_directory / L"last.json", direct_host, profile_error) || direct_host.host_campaign != "L4D2C3") return fail_ui(170);
+        pump();
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_ui(170);
+        if (!checkpoint_load_match_profile(match_directory / L"MatchTest.json", saved_match, profile_error) || saved_match.campaigns.size() != 2) return fail_ui(171);
+        if (!click(435, 345) || requests() != 1) return fail_ui(172);
+        lobbyscreening::MatchProfile last_started_match;
+        if(!checkpoint_load_match_profile(plugin_directory/L"LobbyScreening"/L"local"/L"matching-default.json",last_started_match,profile_error) ||
+           last_started_match.campaigns!=saved_match.campaigns ||
+           !lobbyscreening::same_search_options(last_started_match.search,matching_conditions.search)) return fail_ui(186);
+        if (last_distance() != 3 || last_limit() != 29 || last_slots() != 2 || !last_near("match_rank", 42) ||
+            !has_string("match_only", "yes", 0) || !has_string("Game:mode", "coop", 0) || !has_string("Game:difficulty", "hard", 0) ||
+            !has_number("match_number", 8, -2) || has_string("disabled_match", "no", 0) || has_number("disabled_match_number", 999, 0) ||
+            has_string("channel_only", "yes", 0)) return fail_ui(180);
+        lobbyscreening::FilterConfig channel_saved;
+        if (!checkpoint_load_filter_config(last_path, channel_saved, profile_error) || !lobbyscreening::same_filter_config(channel_saved, channel_conditions)) return fail_ui(181);
+        steam_pump();
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(152);
+        pump();
+        if (dispatches() != 2) return fail_view(153);
+        if (!toggle()) return fail_view(154);
+        if (argc == 7) {
+            std::vector<std::uint32_t> pixels;
+            UINT width = 0, height = 0;
+            if (!capture_pixels(device, pixels, width, height) || !save_capture(argv[6], pixels, width, height)) return fail_view(158);
+        }
+        const int previous_mouse_down = forwarded_mouse_down;
+        if (!click(1100, 620) || forwarded_mouse_down != previous_mouse_down) return fail_ui(159);
+        if (!click(100, 350) || forwarded_mouse_down != previous_mouse_down + 1) return fail_ui(155);
+        if (!click(1050, 692) || forwarded_mouse_down != previous_mouse_down + 1) return fail_ui(160);
+        if (!click(1100, 620) || forwarded_mouse_down != previous_mouse_down + 2) return fail_ui(161);
+        if (!toggle()) return fail_view(156);
+        pump();
+        if (dispatches() != 3) return fail_view(157);
+        // Returning to the channel must use only its own saved Steam conditions.
+        if (!click(35, 80) || !click(120, 128) || requests() != 2) return fail_ui(182);
+        if (last_distance() != 0 || last_limit() != 11 || last_slots() != 3 || !last_near("", 0) ||
+            !has_string("channel_only", "yes", 0) || !has_string("Game:mode", "versus", 0) ||
+            has_string("match_only", "yes", 0) || has_number("match_number", 8, -2)) return fail_ui(183);
+        device->Release();
+        d3d->Release();
+        DestroyWindow(window);
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(test_directory, cleanup_error);
+        return fail_view(0);
+    }
+    if (matching_preview) {
+        if (!click(35, 100)) return fail_view(145);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(146);
+    }
+    if (group_preview) {
+        if (!click(35, 132)) return fail_view(185);
+    }
+    if (group_test) {
+        const auto fail_group=[&](int code) { std::vector<std::uint32_t> pixels; UINT width=0,height=0;
+            if(capture_pixels(device,pixels,width,height)) save_capture(L"server-ui-failure.bmp",pixels,width,height); std::fprintf(stderr,"Server UI check failed: %d\n",code); return code; };
+        HMODULE steam = LoadLibraryW(argv[5]); if (!steam) return fail_group(186);
+        auto server_pump = reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam, "FakeServersPump"));
+        auto server_requests = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeServersRequests"));
+        auto valid = reinterpret_cast<bool (__cdecl*)()>(GetProcAddress(steam, "FakeServersValid"));
+        if (!server_pump || !server_requests || !valid || !click(35,132) || !click(120,80)) return fail_group(187);
+        for (int i = 0; i < 12; ++i) {
+            server_pump(); Sleep(100);
+            if (FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(188);
+        }
+        if (server_requests() < 2 || !valid() || !click(145,163) || !click(935,139)) return fail_group(189);
+        for(int frame=0;frame<6;++frame) { server_pump(); Sleep(110);
+            if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(190); }
+        // Force the ordinary persistence timer, then inspect the record produced
+        // by an actual list selection and manual detail refresh.
+        Sleep(2100);
+        if (FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(190);
+        std::map<std::uint64_t,lobbyscreening::GroupServer> servers;
+        std::string error;
+        if (!checkpoint_load_group_servers(plugin_directory / L"LobbyScreening" / L"local" / L"servers.sqlite3", servers, error) || servers.size() != 7) return fail_group(191);
+        if (std::none_of(servers.begin(),servers.end(),[](const auto& item) { return item.second.rules_known && item.second.players_known; })) return fail_group(192);
+        const auto filters_path=plugin_directory / L"LobbyScreening" / L"user" / L"server" / L"filters.json";
+        // Chips select independently; cancel preserves the rules, and delete
+        // removes the full selection in a single persisted update.
+        if(!click(1040,455)) return fail_group(194);
+        for(wchar_t c:std::wstring(L"测试")) SendMessageW(window,WM_CHAR,c,0);
+        if(!click(1253,455)) return fail_group(194);
+        Sleep(400); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(194);
+        lobbyscreening::GroupFilters saved_filters;
+        if(!checkpoint_load_group_filters(filters_path,saved_filters,error) || saved_filters.keywords!=std::vector<std::string>{"测试"}) return fail_group(195);
+        if(!click(1040,455)) return fail_group(196);
+        for(wchar_t c:std::wstring(L"第二个")) SendMessageW(window,WM_CHAR,c,0);
+        if(!click(1253,455)) return fail_group(196);
+        if(!click(905,475) || !click(950,475) || !click(1240,433)) return fail_group(196); // Cancel selection.
+        if(!checkpoint_load_group_filters(filters_path,saved_filters,error) || saved_filters.keywords.size()!=2) return fail_group(196);
+        if(!click(905,475) || !click(950,475) || !click(1195,433)) return fail_group(196);
+        Sleep(400); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(196);
+        if(!checkpoint_load_group_filters(filters_path,saved_filters,error) || !saved_filters.keywords.empty()) return fail_group(197);
+        // The independent panel split is persisted in local settings.
+        const LPARAM split=MAKELPARAM(1100,411),moved=MAKELPARAM(1100,431);
+        SendMessageW(window,WM_MOUSEMOVE,0,split); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,split); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_MOUSEMOVE,MK_LBUTTON,moved); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_LBUTTONUP,0,moved); device->Present(nullptr,nullptr,nullptr,nullptr);
+        lobbyscreening::AppSettings layout;
+        if(!checkpoint_load_app_settings(local_directory/L"settings.json",layout) || layout.server_panes[0]==2) return fail_group(198);
+        // Bookmark the selected server, then verify each source owns its filters.
+        if(!click(975,139)) return fail_group(199);
+        if(!checkpoint_load_group_servers(plugin_directory/L"LobbyScreening"/L"local"/L"servers.sqlite3",servers,error) ||
+           std::count_if(servers.begin(),servers.end(),[](const auto& item) { return item.second.favorite; })!=1) return fail_group(200);
+        if(!click(173,117) || !click(120,80)) return fail_group(201); // Internet has no clan filter.
+        for(int frame=0;frame<6;++frame) { server_pump(); Sleep(110); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(201); }
+        if(!checkpoint_load_group_servers(plugin_directory/L"LobbyScreening"/L"local"/L"servers.sqlite3",servers,error) || servers.size()!=14 || !valid()) return fail_group(202);
+        if(!click(277,117)) return fail_group(203); // Favorites defaults to ignoring both rule lists.
+        if(!click(895,475)) return fail_group(203); // The splitter moved the first rules panel down by 20px.
+        lobbyscreening::GroupFilters favorites_filters;
+        const auto favorites_path=filters_path.parent_path()/L"favorites-filters.json";
+        if(!checkpoint_load_group_filters(favorites_path,favorites_filters,error) || !favorites_filters.use_keywords || favorites_filters.use_ips) return fail_group(204);
+        if(!checkpoint_load_group_filters(filters_path,saved_filters,error) || !saved_filters.use_keywords) return fail_group(205);
+        // Column headers remain unchanged while the body scrolls.
+        if (!click(680,133) || !click(120,80) || !click(120,80)) return fail_group(193);
+        // Clear only the fixture favorite. The confirmation must show both
+        // lines; restoring must remove the temp database and retain the row.
+        if(!click(238,74)) return fail_group(215);
+        SendMessageW(window,WM_KEYDOWN,VK_RETURN,1);
+        if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(216);
+        SendMessageW(window,WM_KEYUP,VK_RETURN,0);
+        if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(216);
+        const auto staged=plugin_directory/L"LobbyScreening"/L"temp"/L"favorites-clear.sqlite3";
+        if(!std::filesystem::exists(staged)) return fail_group(217);
+        if(!checkpoint_load_group_servers(local_directory/L"servers.sqlite3",servers,error) ||
+           std::any_of(servers.begin(),servers.end(),[](const auto& item) { return item.second.favorite; })) return fail_group(218);
+        if(!click(1195,80) || std::filesystem::exists(staged)) return fail_group(219);
+        if(!checkpoint_load_group_servers(local_directory/L"servers.sqlite3",servers,error) ||
+           std::count_if(servers.begin(),servers.end(),[](const auto& item) { return item.second.favorite; })!=1) return fail_group(220);
+        device->Release(); d3d->Release(); DestroyWindow(window);
+        std::error_code group_cleanup_error;
+        std::filesystem::remove_all(test_directory, group_cleanup_error);
+        return fail_view(0);
+    }
+    if (settings_preview) {
+        if (!click(40, 675)) return fail_view(147);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(148);
+    }
+    if (maximize_test) {
+        // The main window captures its own controls, while the game menu
+        // outside it remains usable. Drags keep ownership through release.
+        const int down_before=forwarded_mouse_down,up_before=forwarded_mouse_up;
+        if(!click(30,45) || forwarded_mouse_down!=down_before+1 || forwarded_mouse_up!=up_before+1) return fail_view(211);
+        if(!click(300,310) || forwarded_mouse_down!=down_before+1 || forwarded_mouse_up!=up_before+1) return fail_view(212);
+        const auto drag_mouse=[&](int from_x,int from_y,int to_x,int to_y) {
+            SendMessageW(window,WM_MOUSEMOVE,0,MAKELPARAM(from_x,from_y)); device->Present(nullptr,nullptr,nullptr,nullptr);
+            SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(from_x,from_y)); device->Present(nullptr,nullptr,nullptr,nullptr);
+            SendMessageW(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(to_x,to_y)); device->Present(nullptr,nullptr,nullptr,nullptr);
+            SendMessageW(window,WM_LBUTTONUP,0,MAKELPARAM(to_x,to_y)); device->Present(nullptr,nullptr,nullptr,nullptr);
+        };
+        drag_mouse(310,172,50,172);
+        if(forwarded_mouse_up!=up_before+1) return fail_view(213);
+        drag_mouse(50,172,310,172);
+        if(forwarded_mouse_down!=down_before+2 || forwarded_mouse_up!=up_before+2) return fail_view(214);
+        lobbyscreening::WindowGeometry geometry;
+        const auto window_path = local_directory / L"window.json";
+        const auto original_size = [&]() {
+            return geometry.x == 180 && geometry.y == 90 && geometry.width == 1000 && geometry.height == 620;
+        };
+        if (!click(1150, 100)) return fail_view(122);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(123);
+        if (!checkpoint_load_window_geometry(window_path, geometry) || !geometry.maximized || !original_size()) return fail_view(124);
+        if (!click(1250, 9)) return fail_view(125);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(126);
+        if (!checkpoint_load_window_geometry(window_path, geometry) || geometry.maximized || !original_size()) return fail_view(127);
+        if (!click(1150, 100)) return fail_view(128);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(129);
+        if (!toggle()) return fail_view(130);
+        pump();
+        if (!toggle()) return fail_view(131);
+        pump();
+        if (!click(1250, 9)) return fail_view(132);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(133);
+        if (!checkpoint_load_window_geometry(window_path, geometry) || geometry.maximized || !original_size()) return fail_view(134);
+        device->Release();
+        d3d->Release();
+        DestroyWindow(window);
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(test_directory, cleanup_error);
+        return fail_view(0);
+    }
+    if (controls_test) {
+        auto registrations = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(cvar_module, "FakeRegisteredCount"));
+        auto registration_thread = reinterpret_cast<DWORD (__cdecl*)()>(GetProcAddress(cvar_module, "FakeRegistrationThread"));
+        auto invoke = reinterpret_cast<bool (__cdecl*)(const char*)>(GetProcAddress(cvar_module, "FakeInvokeLobby"));
+        if (!registrations || !registration_thread || !invoke || registrations() != 1 || registration_thread() != GetCurrentThreadId()) return fail_view(91);
+        const auto command = [&](const char* argument) {
+            if (!invoke(argument) || FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return false;
+            pump();
+            return SUCCEEDED(device->Present(nullptr, nullptr, nullptr, nullptr));
+        };
+        if (!command("open") || dispatches() != 1) return fail_view(92);
+        if (!command("toggle") || dispatches() != 1 || !command("close") || dispatches() != 1) return fail_view(93);
+        if (!command("toggle") || dispatches() != 2 || !command("close") || dispatches() != 2) return fail_view(94);
+        if (!command(nullptr) || dispatches() != 3 || !command("unknown") || dispatches() != 3) return fail_view(95);
+        if (!click(40, 675)) return fail_view(96);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(97);
+        if (!click(430, 192)) return fail_view(98);
+        BYTE custom_keys[256]{};
+        std::copy(std::begin(saved), std::end(saved), std::begin(custom_keys));
+        custom_keys[VK_CONTROL] = 0x80;
+        custom_keys[VK_SHIFT] = 0;
+        SetKeyboardState(custom_keys);
+        SendMessageW(window, WM_KEYDOWN, VK_F8, 1);
+        SetKeyboardState(saved);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(99);
+        SendMessageW(window, WM_KEYUP, VK_F8, 0);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(100);
+        const auto settings_path = local_directory / L"settings.json";
+        lobbyscreening::AppSettings settings;
+        if (!checkpoint_load_app_settings(settings_path, settings) || settings.hotkey.key != VK_F8 ||
+            !settings.hotkey.control || settings.hotkey.shift || settings.show_debug) return fail_view(101);
+        if (!click(411, 352) || !checkpoint_load_app_settings(settings_path, settings) || !settings.show_debug) return fail_view(102);
+        if (!click(411, 352) || !checkpoint_load_app_settings(settings_path, settings) || settings.show_debug) return fail_view(119);
+        if (!click(411, 352) || !checkpoint_load_app_settings(settings_path, settings) || !settings.show_debug) return fail_view(120);
+        if (std::filesystem::exists(log_directory)) return fail_view(103);
+        // The sheet stays within the main window, blocks the background and
+        // cannot be dragged like the previous independent settings window.
+        lobbyscreening::WindowGeometry before_sheet,after_sheet;
+        if(!checkpoint_load_window_geometry(local_directory/L"window.json",before_sheet)) return fail_view(208);
+        const LPARAM sheet_start=MAKELPARAM(600,123),sheet_end=MAKELPARAM(680,175);
+        SendMessageW(window,WM_MOUSEMOVE,0,sheet_start); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,sheet_start); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_MOUSEMOVE,MK_LBUTTON,sheet_end); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_LBUTTONUP,0,sheet_end); device->Present(nullptr,nullptr,nullptr,nullptr);
+        if(!checkpoint_load_window_geometry(local_directory/L"window.json",after_sheet) || before_sheet.x!=after_sheet.x || before_sheet.y!=after_sheet.y || before_sheet.width!=after_sheet.width) return fail_view(208);
+        if(!click(320,173) || !click(320,196) || !click(320,219) || !click(320,241)) return fail_view(209);
+        // About and files are categories of the same modal, not extra windows.
+        if(!click(35,100) || !click(984,123)) return fail_view(210);
+        std::vector<std::uint32_t> sheet_pixels; UINT sheet_width=0,sheet_height=0;
+        if(!capture_pixels(device,sheet_pixels,sheet_width,sheet_height)) return fail_view(210);
+        const auto channel_pixel=sheet_pixels[static_cast<std::size_t>(68)*sheet_width+20];
+        const auto matching_pixel=sheet_pixels[static_cast<std::size_t>(100)*sheet_width+20];
+        if((channel_pixel&0xff)<=(matching_pixel&0xff)) return fail_view(210); // Background page did not change.
+        if (!command("close")) return fail_view(104);
+        if (!toggle()) return fail_view(105);
+        pump();
+        if (dispatches() != 3) return fail_view(106);
+        SetKeyboardState(custom_keys);
+        SendMessageW(window, WM_KEYDOWN, VK_F8, 1);
+        SetKeyboardState(saved);
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(107);
+        SendMessageW(window, WM_KEYUP, VK_F8, 0);
+        pump();
+        if (dispatches() != 4 || FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(108);
+        if (!click(1250, 9)) return fail_view(109);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(110);
+        lobbyscreening::WindowGeometry geometry;
+        const auto window_path = local_directory / L"window.json";
+        if (!checkpoint_load_window_geometry(window_path, geometry) || !geometry.maximized) return fail_view(111);
+        if (!click(1250, 9)) return fail_view(112);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(113);
+        if (!checkpoint_load_window_geometry(window_path, geometry) || geometry.maximized) return fail_view(114);
+        device->Release();
+        d3d->Release();
+        DestroyWindow(window);
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(test_directory, cleanup_error);
+        return fail_view(0);
+    }
+    if (ime_test) {
+        if (!IsWindowUnicode(window)) return fail_view(53);
+        HIMC original_context = ImmGetContext(window);
+        if (original_context) {
+            ImmReleaseContext(window, original_context);
+            ImmAssociateContext(window, nullptr);
+        }
+        if (!click(130, 82)) return fail_view(41);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(42);
+        pump();
+        if (original_context) {
+            HIMC active_context = ImmGetContext(window);
+            if (!active_context) return fail_view(45);
+            ImmReleaseContext(window, active_context);
+        }
+        if (!SendMessageW(window, WM_UNICHAR, UNICODE_NOCHAR, 0)) return fail_view(46);
+        SendMessageW(window, WM_IME_CHAR, L'中', 0);
+        SendMessageW(window, WM_CHAR, L'文', 0);
+        SendMessageW(window, WM_UNICHAR, L'龘', 0);
+        for (int frame = 0; frame < 4; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(42);
+        if (!click(950, 366)) return fail_view(43);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(44);
+        if (!click(550, 359)) return fail_view(47);
+        for (wchar_t character : std::wstring(L"中文配置")) SendMessageW(window, WM_IME_CHAR, character, 0);
+        for (int frame = 0; frame < 4; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(48);
+        if (!click(508, 379)) return fail_view(49);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(50);
+        const auto saved_config = config_directory / L"中文配置.json";
+        std::ifstream config(saved_config, std::ios::binary);
+        const std::string contents((std::istreambuf_iterator<char>(config)), std::istreambuf_iterator<char>());
+        if (!config && !config.eof()) return fail_view(51);
+        lobbyscreening::FilterConfig ime_saved;
+        std::string parse_error;
+        if(!lobbyscreening::load_filter_config(saved_config,ime_saved,parse_error) || ime_saved.keyword!=u8"中文龘") return fail_view(52);
+    }
+    if (profile_test) {
+        HMODULE steam = LoadLibraryW(argv[5]);
+        if (!steam) return fail_view(57);
+        auto set_scenario = reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(steam, "FakeSteamSetScenario"));
+        auto steam_pump = reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam, "FakeSteamPump"));
+        auto requests = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamRequests"));
+        if (!set_scenario || !steam_pump || !requests) return fail_view(58);
+        set_scenario(1);
+        lobbyscreening::FilterConfig remembered;
+        std::string error, source;
+        const auto read_last = [&]() {
+            return checkpoint_load_filter_config(last_path, remembered, error, &source, true);
+        };
+        if (!read_last() || source != "Alpha.json") return fail_view(59);
+        if (!click(120, 124) || requests() != 1 || !read_last() || source != "Alpha.json") return fail_view(60);
+        if (!click(945, 422) || !click(1010, 366)) return fail_view(61);
+        if (!read_last() || source != "Beta.json" || remembered.display.campaign_filter != lobbyscreening::CampaignFilter::Addon) return fail_view(62);
+        steam_pump();
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(63);
+        if (!click(120, 124) || requests() != 2 || !read_last() || source != "Beta.json") return fail_view(64);
+        steam_pump();
+        if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr)) || !click(120, 124)) return fail_view(65);
+        if (!click(130, 82)) return fail_view(66);
+        SendMessageW(window, WM_CHAR, L'x', 0);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(67);
+        if (!read_last() || !source.empty() || remembered.keyword != "x") return fail_view(68);
+        if (!click(950, 366)) return fail_view(69);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(70);
+        if (!click(550, 359)) return fail_view(71);
+        for (wchar_t character : std::wstring(L"Saved")) SendMessageW(window, WM_CHAR, character, 0);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(72);
+        if (!click(508, 379)) return fail_view(73);
+        const auto saved_path = config_directory / L"Saved.json";
+        if (!std::filesystem::exists(saved_path) || !read_last() || source != "Saved.json" || remembered.keyword != "x") return fail_view(74);
+        if (!click(130, 82)) return fail_view(75);
+        SendMessageW(window, WM_CHAR, L'y', 0);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(76);
+        if (!read_last() || !source.empty() || remembered.keyword != "xy") return fail_view(78);
+        lobbyscreening::FilterConfig saved_profile;
+        if (!checkpoint_load_filter_config(saved_path, saved_profile, error) || saved_profile.keyword != "x") return fail_view(79);
+        if (!click(945, 405) || !click(1130, 366)) return fail_view(80);
+        if (!std::filesystem::exists(alpha_path) || !click(590, 379) || !std::filesystem::exists(alpha_path)) return fail_view(81);
+        if (!click(1130, 366) || !click(535, 379)) return fail_view(82);
+        if (std::filesystem::exists(alpha_path) || !std::filesystem::exists(beta_path) || !std::filesystem::exists(last_path)) return fail_view(83);
+        if (!click(945, 452) || !click(1130, 366) || !click(535, 379) ||
+            !std::filesystem::exists(last_path) || !std::filesystem::exists(config_directory / L"default.json")) return fail_view(88);
+        Sleep(1050);
+        if (!click(945, 430) || !click(1010, 366)) return fail_view(84);
+        if (!read_last() || source != "Saved.json" || remembered.keyword != "x") return fail_view(85);
+        if (!click(1130, 366) || !std::filesystem::exists(saved_path) || !click(535, 379)) return fail_view(86);
+        if (std::filesystem::exists(saved_path) || !read_last() || !source.empty() || remembered.keyword != "x") return fail_view(87);
+        if (!click(955, 124) || !read_last() || !source.empty() || remembered.search.string_filters.size() != 1 ||
+            !remembered.search.string_filters[0].enabled || !remembered.search.string_filters[0].key.empty()) return fail_view(89);
+    }
+    if (layout_test) {
+        HMODULE steam = LoadLibraryW(argv[5]);
+        if (!steam) return fail_view(92);
+        auto set_scenario = reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(steam, "FakeSteamSetScenario"));
+        auto steam_pump = reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam, "FakeSteamPump"));
+        auto requests = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam, "FakeSteamRequests"));
+        if (!set_scenario || !steam_pump || !requests) return fail_view(93);
+        set_scenario(2);
+        if (requests() != 0 || dispatches() != 1) return fail_view(144);
+        if (!click(120, 124)) return fail_view(94);
+        steam_pump();
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(95);
+        if (!click(120, 167)) return fail_view(96);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(141);
+        std::vector<std::uint32_t> before, after;
+        UINT width = 0, height = 0;
+        if (!capture_pixels(device, before, width, height) || width != 1280 || height != 720) return fail_view(115);
+        const auto selected_before_sort = before;
+        if (!click(150, 145) || !click(120, 167)) return fail_view(138);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(142);
+        if (!capture_pixels(device, after, width, height)) return fail_view(138);
+        const auto selected_after_sort = after;
+        if (!click(150, 145) || !click(120, 167)) return fail_view(139);
+        for (int frame = 0; frame < 3; ++frame) if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(143);
+        if (!capture_pixels(device, before, width, height)) return fail_view(139);
+        const auto detail_difference = [width](const std::vector<std::uint32_t>& first, const std::vector<std::uint32_t>& second) {
+            int count = 0;
+            // Compare stable facts only; the right column contains a live clock.
+            for (int row = 595; row < 700; ++row) for (int column = 95; column < 480; ++column) {
+                const auto index = static_cast<std::size_t>(row) * width + column;
+                if (first[index] != second[index]) ++count;
+            }
+            return count;
+        };
+        const int sorted_difference = detail_difference(selected_before_sort, selected_after_sort);
+        const int restored_difference = detail_difference(selected_before_sort, before);
+        if (sorted_difference < 500 || restored_difference > 100) {
+            std::fprintf(stderr, "Sort selection differences: reversed=%d restored=%d\n", sorted_difference, restored_difference);
+            return fail_view(140);
+        }
+        for (const auto& position : {std::pair<int, int>{150, 350}, std::pair<int, int>{300, 640}}) {
+            SendMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(position.first, position.second));
+            if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(97);
+            for (int step = 0; step < 15; ++step) {
+                SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), MAKELPARAM(position.first, position.second));
+                if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(98);
+            }
+        }
+        if (!capture_pixels(device, after, width, height)) return fail_view(116);
+        const auto changed = [&](int left, int top, int right, int bottom) {
+            int count = 0;
+            for (int row = top; row < bottom; ++row) for (int column = left; column < right; ++column) {
+                const auto index = static_cast<std::size_t>(row) * width + column;
+                if (before[index] != after[index]) ++count;
+            }
+            return count;
+        };
+        const int header_changes = changed(95, 136, 900, 151);
+        const int list_changes = changed(95, 155, 900, 530);
+        const int detail_changes = changed(95, 578, 900, 700);
+        if (header_changes > 2 * (900 - 95) || list_changes < 500 || detail_changes < 500) {
+            std::fprintf(stderr, "Scrolled pixels changed: header=%d list=%d detail=%d\n", header_changes, list_changes, detail_changes);
+            return fail_view(117);
+        }
+        // Locate the frozen Join button independently of the resizable divider.
+        int join_top=720,join_bottom=0;
+        for(int row=500;row<700;++row) {
+            int blue=0;
+            for(int column=830;column<900;++column) {
+                const auto p=after[static_cast<std::size_t>(row)*width+column];
+                const int b=p&255,g=(p>>8)&255,r=(p>>16)&255;
+                if(b>60 && b>r+30 && g>r+20) ++blue;
+            }
+            if(blue>30) { join_top=(std::min)(join_top,row); join_bottom=row; }
+        }
+        if(join_bottom<=join_top) return fail_view(118);
+        int blue_pixels = 0;
+        int border_pixels = 0;
+        int pulse_x=850,pulse_y=join_top,contrast=-1;
+        for (int row = join_top; row <= join_bottom; ++row) for (int column = 830; column < 900; ++column) {
+            const auto pixel = after[static_cast<std::size_t>(row) * width + column];
+            const int blue = pixel & 0xff, green = (pixel >> 8) & 0xff, red = (pixel >> 16) & 0xff;
+            if (blue > 60 && blue > red + 30 && green > red + 20) ++blue_pixels;
+        }
+        if (blue_pixels < 300) return fail_view(118);
+        for (int row = join_top-3; row <= join_bottom+3; ++row) for (int column = 820; column < 909; ++column) {
+            const auto pixel = after[static_cast<std::size_t>(row) * width + column];
+            const int blue = pixel & 0xff, green = (pixel >> 8) & 0xff, red = (pixel >> 16) & 0xff;
+            if (red > 150 && green > 110 && red > blue + 60) {
+                ++border_pixels;
+                if(red-blue>contrast) { contrast=red-blue; pulse_x=column; pulse_y=row; }
+            }
+        }
+        if (border_pixels < 20) return fail_view(135);
+        int darkest = 765, brightest = 0;
+        for (int sample = 0; sample < 6; ++sample) {
+            Sleep(200);
+            if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr)) || !capture_pixels(device, after, width, height)) return fail_view(136);
+            const auto pixel = after[static_cast<std::size_t>(pulse_y) * width + pulse_x];
+            const int brightness = static_cast<int>(pixel & 0xff) + static_cast<int>((pixel >> 8) & 0xff) + static_cast<int>((pixel >> 16) & 0xff);
+            darkest = (std::min)(darkest, brightness);
+            brightest = (std::max)(brightest, brightness);
+        }
+        if (brightest - darkest < 35) return fail_view(137);
+    }
+    if ((argc == 5 && !ime_test && !hotkey_restart_test) || compact_preview || matching_preview || settings_preview || group_preview) {
+        IDirect3DSurface9* target = nullptr;
+        IDirect3DSurface9* copy = nullptr;
+        if (FAILED(device->GetRenderTarget(0, &target))) return 16;
+        D3DSURFACE_DESC desc{};
+        if (FAILED(target->GetDesc(&desc)) || FAILED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)) || FAILED(device->GetRenderTargetData(target, copy))) return 17;
+        D3DLOCKED_RECT pixels{};
+        if (FAILED(copy->LockRect(&pixels, nullptr, D3DLOCK_READONLY))) return 18;
+        BITMAPFILEHEADER header{};
+        BITMAPINFOHEADER info{};
+        header.bfType = 0x4d42;
+        header.bfOffBits = sizeof(header) + sizeof(info);
+        header.bfSize = header.bfOffBits + desc.Width * desc.Height * 4;
+        info.biSize = sizeof(info);
+        info.biWidth = static_cast<LONG>(desc.Width);
+        info.biHeight = static_cast<LONG>(desc.Height);
+        info.biPlanes = 1;
+        info.biBitCount = 32;
+        info.biCompression = BI_RGB;
+        std::ofstream screenshot(std::filesystem::path(argv[compact_preview || matching_preview || settings_preview || group_preview ? 5 : 4]), std::ios::binary);
+        screenshot.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        screenshot.write(reinterpret_cast<const char*>(&info), sizeof(info));
+        for (UINT row = desc.Height; row > 0; --row) screenshot.write(static_cast<const char*>(pixels.pBits) + (row - 1) * pixels.Pitch, desc.Width * 4);
+        copy->UnlockRect();
+        copy->Release();
+        target->Release();
+        if (!screenshot) return 19;
+    }
+    if (!toggle()) return 24;
+    pump();
+    if (dispatches() != 1 || !input_enabled() || input_changes() != 0) return 25;
+    if (!toggle()) return 27;
+    pump();
+    if (dispatches() != 2 || !arguments_valid() || !input_enabled() || input_changes() != 0) return 28;
+    for (int failure_mode = 1; failure_mode <= 6; ++failure_mode) {
+        if (!toggle()) return 33;
+        set_mode(failure_mode);
+        if (!toggle()) return 34;
+        pump();
+        if (dispatches() != 2 || !input_enabled() || input_changes() != 0) return 35;
+    }
+    if (!toggle()) return 36;
+    set_mode(0);
+    if (!toggle() || !toggle()) return 37;
+    pump();
+    if (dispatches() != 2) return 38;
+    if (!toggle()) return 39;
+    pump();
+    if (dispatches() != 3 || !arguments_valid()) return 40;
+    if (FAILED(device->Reset(&parameters))) return 10;
+    if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return 11;
+    SendMessageW(window,WM_QUERYENDSESSION,0,0);
+    if (!std::filesystem::exists(config_directory / L"default.json")) return 12;
+    if (!std::filesystem::exists(local_directory / L"window.json")) return 13;
+    if (std::filesystem::exists(log_directory)) return 14;
+    if (std::filesystem::exists(local_appdata / L"LobbyScreening")) return 15;
+    device->Release();
+    d3d->Release();
+    DestroyWindow(window);
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(test_directory, cleanup_error);
+    return 0;
+}

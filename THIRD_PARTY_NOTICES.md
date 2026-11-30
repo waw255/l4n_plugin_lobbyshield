@@ -1,8 +1,22 @@
 # Third-party notices
 
+## nlohmann/json
+
+Version 3.11.3, MIT License. The bundled header and license are in
+`third_party/nlohmann/`. Copyright (c) 2013-2022 Niels Lohmann.
+Source: https://github.com/nlohmann/json/tree/v3.11.3
+
+Header SHA-256: `9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6`.
+
+## Windows SQLite
+
+The server cache uses the Windows system `winsqlite3.dll` via the public SDK
+header. No SQLite binary is redistributed. SQLite is public domain:
+https://www.sqlite.org/copyright.html
+
 ## L4N plugin interface
 
-`src/l4n_plugin.h` contains interface declarations adapted from the header
+`src/plugin/l4n_plugin.h` contains interface declarations adapted from the header
 distributed with L4N. The available L4N package does not include a license for
 that header; confirm its redistribution terms with the L4N author before
 publishing it. The L4N package itself is not included in this repository.
