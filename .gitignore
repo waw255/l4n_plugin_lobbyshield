@@ -1,6 +1,8 @@
 /build/
 /out/
 /backups/
+/local-only/
+matching-research.md
 /.vs/
 __pycache__/
 *.py[cod]
