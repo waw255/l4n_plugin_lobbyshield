@@ -12,6 +12,7 @@ struct FilterConfig {
     SearchOptions search;
     SearchOptions display;
     bool hide_invalid_counts = false;
+    bool verify_entry = false;
     std::string keyword;
 };
 

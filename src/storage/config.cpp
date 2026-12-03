@@ -43,7 +43,7 @@ bool ensure_default_config(const std::filesystem::path& directory, std::string& 
 
 bool same_filter_config(const FilterConfig& first, const FilterConfig& second) {
     return same_search_options(first.search, second.search) && same_search_options(first.display, second.display) &&
-           first.hide_invalid_counts == second.hide_invalid_counts && first.keyword == second.keyword;
+           first.hide_invalid_counts == second.hide_invalid_counts && first.verify_entry == second.verify_entry && first.keyword == second.keyword;
 }
 
 bool save_filter_config(const std::filesystem::path& path, const FilterConfig& config, std::string& error, const std::string& source, bool allow_draft, SaveMode mode) {

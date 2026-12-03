@@ -100,9 +100,9 @@ int main() {
     for(std::uint64_t t=0;t<=10000;t+=250) {
         auto o=playing(); o.sampled_ms=1000+t; o.loss.reset(); o.choke.reset();
         const auto event=task.observe(o,1000+t);
-        if(t==10000) assert(event==MatchEvent::NeedsDecision && task.active() && !task.expired(9999999));
+        if(t==10000) assert(event==MatchEvent::NeedsDisconnect && task.active());
     }
-    const auto actions=task.actions(); assert(std::find(actions.begin(),actions.end(),HostTaskAction::Switch)!=actions.end()); // Missing quality data also offers native re-search.
+    const auto actions=task.actions(); assert(std::find(actions.begin(),actions.end(),HostTaskAction::ContinuePlaying)==actions.end()); // Missing metrics go through automatic recovery.
     task.accept(); assert(task.phase()==HostMatchPhase::Complete);
     assert(task.start({100},1000,20,30)); task.set_quality(settings); task.observe(playing(),1000);
     auto lost=playing(); lost.received_data=false;
@@ -112,10 +112,10 @@ int main() {
     task.stop();
     assert(task.start({100,200},1000,20,30));
     task.requesting(1000); task.cancelled(2000,true); assert(task.advance(2000));
-    task.recovering(2000); task.recovering(9000); // Repeated create attempts share one recovery deadline.
-    assert(task.phase()==HostMatchPhase::Waiting && !task.recovery_expired(31999) && task.recovery_expired(32000));
+    task.recovering(2000); task.recovering(9000); // Repeated recovery never imposes a global search timeout.
+    assert(task.phase()==HostMatchPhase::Waiting && task.active() && !task.expired(999999999));
     task.retry(32001); assert(task.requesting(32001)); task.started(33000);
-    assert(!task.recovery_expired(999999) && !task.expired(52000) && task.expired(52001));
+    assert(!task.expired(52000) && task.expired(52001));
     task.stop();
     assert(task.start({100},1000,20,30)); task.set_quality(settings);
     for(std::uint64_t t=0;t<10000;t+=250) {
@@ -123,18 +123,10 @@ int main() {
         assert(task.observe(o,1000+t)==MatchEvent::None);
     }
     auto gap=playing(); gap.received_data=false;
-    assert(task.observe(gap,11000)==MatchEvent::NeedsDecision); // A short packet gap is not a failed quality vote.
-    assert(task.observe(gap,12000)==MatchEvent::None);
-    gap.target_confirmed=false; gap.connection=ConnectionState::Disconnected;
-    assert(task.observe(gap,12001)==MatchEvent::None); // Unknown ownership stays non-destructive.
-    gap.target_confirmed=true;
-    assert(task.observe(gap,12002)==MatchEvent::NeedsDisconnect); // Manual choice still monitors real disconnects.
-    gap.connection=ConnectionState::Playing;
-    assert(task.observe(gap,14000)==MatchEvent::NeedsDisconnect); // Sustained no-packet failure is independent.
-    task.needs_decision(HostDecision::Ownership);
-    const auto safe=task.actions();
-    assert(safe==std::vector<HostTaskAction>({HostTaskAction::Close,HostTaskAction::StopOnly}));
-    assert(task.observe(gap,99999)==MatchEvent::None); // Uncertain ownership cannot become an automatic disconnect.
+    assert(task.observe(gap,11000)==MatchEvent::NeedsDisconnect); // Missing quality data cannot strand the task.
+    task.blacklist_target("missing metrics"); task.cancel_attempt(11000); task.cancelled(12000,true);
+    assert(task.active() && task.phase()==HostMatchPhase::Waiting && task.target()==100);
+    assert(task.advance(13000)==false && task.phase()==HostMatchPhase::Exhausted);
     task.stop(); assert(task.start({100},1000,20,30));
     auto stalled=playing(); stalled.received_data=false;
     assert(task.observe(stalled,2000)==MatchEvent::None && task.observe(stalled,5000)==MatchEvent::NeedsDisconnect);
@@ -153,12 +145,9 @@ int main() {
     auto generation=task.generation(); task.cancel_attempt(2000); assert(task.generation()!=generation);
     generation=task.generation(); task.cancel_attempt(2200); assert(task.generation()==generation); // Repeated cancellation is the same operation.
     task.cancelled(2300,true); assert(task.advance(2400) && task.generation()!=generation);
-    generation=task.generation(); task.needs_decision(); assert(task.generation()!=generation);
-    generation=task.generation(); task.needs_decision(); task.retry(5000);
-    assert(task.generation()==generation && task.phase()==HostMatchPhase::NeedsDecision); // Late retries cannot unpause ownership.
     task.stop(); assert(task.start({100},1000,20,30)); task.requesting(1000);
     MatchObservation unknown;
-    assert(task.observe(unknown,21000)==MatchEvent::NeedsDecision && task.decision()==HostDecision::Ownership);
+    assert(task.observe(unknown,21000)==MatchEvent::NeedsDisconnect); // Expiry works without ownership evidence.
     // Every server type uses the same action policy in both UI surfaces.
     for(const std::string type:{"official","local","dedicated","group"}) {
         task.stop();
@@ -207,11 +196,37 @@ int main() {
         task.retry(5000); task.requesting(5000); task.started(5001);
         assert(task.remaining_ms(6000)==26000); // A state/name change does not restart a deadline.
     }
-    task.stop(); assert(task.start({100},1000,20,30)); task.set_quality(settings); task.requesting(1000); task.started(1001);
-    auto reply=playing(); reply.connection=ConnectionState::Connecting; reply.received_data=false;
-    assert(task.observe(reply,2000)==MatchEvent::None && task.admitted());
-    task.needs_decision();
-    assert(task.actions()==std::vector<HostTaskAction>({HostTaskAction::Close,HostTaskAction::StopOnly}));
+    // A brief unknown sample keeps admission and the original quality deadline.
+    // Persistent unknown evidence recovers automatically, including assessment.
+    task.stop(); assert(task.start({100,200},1000,20,30)); task.set_quality(settings);
+    auto assessment=playing(); assessment.sampled_ms=2000; task.observe(assessment,2000);
+    assert(task.phase()==HostMatchPhase::Assessing);
+    const auto entered_actions=task.actions();
+    assert(task.observe(MatchObservation{},3000)==MatchEvent::None && task.admitted() && task.actions()==entered_actions);
+    assessment.sampled_ms=3500;
+    assert(task.observe(assessment,3500)==MatchEvent::None && task.remaining_ms(3500)==8500);
+    assert(task.observe(MatchObservation{},4000)==MatchEvent::None);
+    assert(task.observe(MatchObservation{},6000)==MatchEvent::NeedsDisconnect);
+    task.blacklist_target("unknown connection"); task.cancel_attempt(6000); task.cancelled(6001,true);
+    assert(task.target()==100 && task.blacklisted(100)); // Keep target until the lobby is restored.
+    assert(task.advance(99999999) && task.target()==200 && !task.admitted());
+    task.requesting(100000000); task.started(100000001);
+    assert(task.remaining_ms(100000100)==19900);
+    // Remote native searches remain unlimited after arbitrarily many errors
+    // and arbitrarily long lobby recovery; each new target gets its own timer.
+    for(const std::string type:{"official","dedicated"}) {
+        task.stop(); assert(task.start_native(1000,20,30)); task.set_server_type(type);
+        for(std::uint64_t i=0;i<100;++i) {
+            const auto now=1000+i*100000000;
+            assert(task.requesting(now)); task.started(now+1);
+            assert(task.phase()==HostMatchPhase::NativeSearch && !task.expired(now+99999999));
+            assert(task.bind_target(100+i,now+2));
+            assert(task.observe(MatchObservation{},now+20002)==MatchEvent::NeedsDisconnect);
+            task.blacklist_target("failed"); task.cancel_attempt(now+20002); task.cancelled(now+20003,true);
+            assert(task.active() && !task.expired(now+90000000));
+            assert(task.advance(now+99999999) && task.active());
+        }
+    }
     quality.start(settings,1000);
     for(std::uint64_t t=0;t<=10000;t+=250) {
         auto o=playing(); o.sampled_ms=1000+t;

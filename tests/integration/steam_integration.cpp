@@ -256,6 +256,14 @@ int wmain(int argc, wchar_t** argv) {
         fake_time += 5000; matching.tick(); assert(matching.waiting());
     }
     matching.stop(); pump(); matching.tick();
+    controller.reset_for_config();
+    assert(controller.start(false,fixture,{"L4D2C1","L4D2C2"})); controller.tick(); pump(); controller.tick();
+    const auto before_next_batch=requests();
+    fake_time+=1499; controller.tick();
+    assert(requests()==before_next_batch && !controller.waiting());
+    ++fake_time; controller.tick();
+    assert(requests()==before_next_batch+1 && controller.waiting());
+    controller.stop(); pump(); controller.tick();
     std::filesystem::remove_all(configs);
     FreeLibrary(steam);
     std::cout << "Steam filters, configuration switching and logging integration passed\n";

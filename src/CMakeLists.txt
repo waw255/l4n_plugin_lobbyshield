@@ -1,6 +1,7 @@
 # Data models, filtering, persistence and state machines. No live Steam session.
 add_library(lobby_core STATIC
     core/core.cpp
+    core/entry_check.cpp
     core/hosting.cpp
     core/matching.cpp
     core/time_format.cpp
@@ -21,6 +22,7 @@ target_include_directories(lobby_core SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/thir
 add_library(lobby_widgets STATIC
     ui/theme/ui_theme.cpp
     ui/widgets/ui_list.cpp
+    ui/widgets/ui_help.cpp
     ui/widgets/ui_panel.cpp
     ui/widgets/ui_text.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp

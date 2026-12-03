@@ -26,11 +26,15 @@ int main() {
     original.display.campaign_filter = CampaignFilter::Addon;
     original.display.state = "lobby";
     original.hide_invalid_counts = true;
+    original.verify_entry = true;
     original.keyword = "战役";
     assert(save_filter_config(path, original, error));
     FilterConfig loaded;
     assert(load_filter_config(path, loaded, error));
     assert(same_filter_config(original, loaded));
+    assert(loaded.verify_entry);
+    loaded.verify_entry=false; assert(!same_filter_config(original,loaded)); loaded.verify_entry=true;
+    FilterConfig default_screening; assert(load_filter_config(directory/L"cfg"/L"default.json",default_screening,error) && !default_screening.verify_entry);
     const auto last_path = directory / L"cfg" / L"last.json";
     std::string source;
     assert(save_filter_config(last_path, original, error, "test.json", true));

@@ -17,6 +17,7 @@ struct NativeLobbySetting {
 std::vector<NativeLobbySetting> native_gameplay_settings(const HostProfile& profile, NativeLobbyAction action);
 struct NativeLobbyRequest {
     std::uint64_t task_generation = 0;
+    std::uint64_t entry_generation = 0;
     NativeLobbyAction action = NativeLobbyAction::Create;
     HostProfile profile;
     std::uintptr_t session = 0;
@@ -25,6 +26,7 @@ struct NativeLobbyRequest {
 };
 struct NativeLobbyResult {
     std::uint64_t task_generation = 0;
+    std::uint64_t entry_generation = 0;
     bool success = false;
     NativeLobbyAction action = NativeLobbyAction::Create;
     std::uintptr_t session = 0;
@@ -52,6 +54,7 @@ public:
     std::optional<NativeLobbyResult> take_result();
     bool busy() const;
     void set_task_generation(std::uint64_t generation);
+    void set_entry_generation(std::uint64_t generation);
 private:
     HWND window_ = nullptr;
     UINT message_ = 0;
@@ -61,6 +64,7 @@ private:
     std::optional<NativeLobbyResult> result_;
     bool executing_ = false;
     std::uint64_t task_generation_ = 0;
+    std::uint64_t entry_generation_ = 0;
 };
 
 }

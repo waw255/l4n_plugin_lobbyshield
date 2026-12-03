@@ -1,4 +1,6 @@
 #include "plugin/l4n_plugin.h"
+#include "core/hosting.h"
+#include "core/entry_check.h"
 #include "storage/config.h"
 #include "server/server_group.h"
 #include "game/native_lobby.h"
@@ -24,6 +26,10 @@ lobbyscreening::GameConnectionSnapshot fixture_game;
 void (__cdecl* fixture_room)(bool,bool) = nullptr;
 int fixture_starts=0,fixture_cancels=0,fixture_disconnects=0;
 int fixture_start_failures=0;
+int fixture_creates=0,fixture_create_failures=0;
+int fixture_channel_joins=0;
+std::uint64_t fixture_channel_target=0;
+bool fixture_channel_join_success=true;
 lobbyscreening::NativeFailure fixture_failure=lobbyscreening::NativeFailure::Retry;
 bool fixture_silent_start=false;
 bool fixture_sampling_gap=false;
@@ -31,6 +37,9 @@ bool fixture_packets=true;
 bool fixture_hold_search_failure=false;
 int fixture_samples=0;
 std::vector<std::uint64_t> fixture_start_times;
+}
+extern "C" __declspec(dllexport) bool __cdecl ChannelFixtureJoin(std::uint64_t lobby) {
+    ++fixture_channel_joins; fixture_channel_target=lobby; return fixture_channel_join_success;
 }
 extern "C" __declspec(dllexport) const lobbyscreening::GameConnectionSnapshot* __cdecl HostingFixtureSample() {
     ++fixture_samples;
@@ -49,6 +58,8 @@ extern "C" __declspec(dllexport) void __cdecl HostingFixtureExecute(const lobbys
     using namespace lobbyscreening;
     result->action=request->action;
     if(request->action==NativeLobbyAction::Create) {
+        ++fixture_creates;
+        if(fixture_create_failures>0) { --fixture_create_failures; result->error="fixture lobby creation failed"; return; }
         fixture_game.available=fixture_game.native_available=true; fixture_game.native_host=true;
         fixture_game.native_state=2; fixture_game.native_session=1234;
         fixture_game.identity.native_lobby=109775241300000123ULL; fixture_game.signon=0;
@@ -133,7 +144,11 @@ int wmain(int argc, wchar_t** argv) {
     const bool profile_test = argc == 6 && std::wstring(argv[4]) == L"--profiles";
     const bool layout_test = argc == 6 && std::wstring(argv[4]) == L"--layout-check";
     const bool matching_test = (argc == 6 || argc == 7) && std::wstring(argv[4]) == L"--matching-check";
-    const bool hosting_test = argc == 6 && std::wstring(argv[4]) == L"--hosting-check";
+    const bool recovery_test = argc == 6 && std::wstring(argv[4]) == L"--hosting-recovery-check";
+    const bool search_schedule_test = argc == 6 && std::wstring(argv[4]) == L"--search-scheduling-check";
+    const bool channel_entry_test = argc == 6 && std::wstring(argv[4]) == L"--channel-entry-check";
+    const bool hosting_test = recovery_test || (argc == 6 && std::wstring(argv[4]) == L"--hosting-check");
+    const bool history_test = argc == 6 && std::wstring(argv[4]) == L"--server-history-check";
     const bool compact_preview = argc == 6 && std::wstring(argv[4]) == L"--compact-preview";
     const bool matching_preview = argc == 6 && std::wstring(argv[4]) == L"--matching-preview";
     const bool group_preview = argc == 6 && std::wstring(argv[4]) == L"--group-preview";
@@ -199,6 +214,18 @@ int wmain(int argc, wchar_t** argv) {
     if(group_test || hosting_test) {
         lobbyscreening::AppSettings paged; paged.list_page_size=3;
         if(!lobbyscreening::save_app_settings(local_directory/L"settings.json",paged)) return 206;
+    }
+    if(history_test) {
+        std::map<std::uint64_t,lobbyscreening::GroupServer> old_history;
+        for(int i=0;i<2;++i) {
+            lobbyscreening::GroupServer server; server.ip=0x7f000060+i; server.port=27015; server.query_port=27016;
+            server.name=i==0?"Earlier visit":"Later visit";
+            server.played_at=i==0?"2026-01-01T00:00:00Z":"2026-01-02T00:00:00Z";
+            server.sources=lobbyscreening::server_source_bit(lobbyscreening::ServerSource::History);
+            old_history.emplace(server.key(),std::move(server));
+        }
+        std::string error;
+        if(!lobbyscreening::save_group_servers(local_directory/L"servers.sqlite3",old_history,error)) return 299;
     }
     if (maximize_test) {
         const lobbyscreening::WindowGeometry geometry{180, 90, 1000, 620, false};
@@ -319,6 +346,187 @@ int wmain(int argc, wchar_t** argv) {
     pump();
     if (dispatches() != 1 || !arguments_valid() || dispatch_thread() != GetCurrentThreadId()) return fail_view(31);
     if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(32);
+    if(history_test) {
+        HMODULE steam=LoadLibraryW(argv[5]); if(!steam) return fail_view(300);
+        auto servers_pump=reinterpret_cast<void(__cdecl*)()>(GetProcAddress(steam,"FakeServersPump"));
+        auto pings=reinterpret_cast<int(__cdecl*)(std::uint32_t,std::uint16_t)>(GetProcAddress(steam,"FakeServersPingRequests"));
+        auto inspect_browser=reinterpret_cast<std::uint64_t(__cdecl*)(int)>(GetProcAddress(module,"ServerBrowserFixtureInspect"));
+        if(!servers_pump || !pings || !inspect_browser) return fail_view(300);
+        const auto frames=[&](int count) {
+            for(int i=0;i<count;++i) { pump(); servers_pump(); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return false; Sleep(25); }
+            return true;
+        };
+        fixture_game={}; fixture_game.available=true; fixture_game.signon=1;
+        fixture_game.identity={1234,100,{0x7f000032,27015}}; fixture_packets=false;
+        if(!frames(16) || !click(35,132) || !frames(6)) return fail_view(301);
+        std::map<std::uint64_t,lobbyscreening::GroupServer> servers; std::string error;
+        const auto current=(0x7f000032ULL<<16)|27015;
+        const auto manual=(0x7f000033ULL<<16)|27015;
+        const auto earliest=(0x7f000060ULL<<16)|27015;
+        if(!checkpoint_load_group_servers(local_directory/L"servers.sqlite3",servers,error) || servers.size()!=3 ||
+           servers.at(current).played_at.empty() || pings(0x7f000032,27015)!=1 || fixture_game.signon!=1 || !fixture_game.map.empty()) return fail_view(302);
+        const auto visited_at=servers.at(current).played_at;
+        fixture_game.signon=6; fixture_game.identity.native_lobby=123;
+        if(!frames(12) || pings(0x7f000032,27015)!=1) return fail_view(303);
+        // The real input widget accepts an address and immediately bookmarks it.
+        if(!click(277,117) || !frames(2) || !click(360,80)) return fail_view(304);
+        for(wchar_t c:std::wstring(L"127.0.0.51:27015")) SendMessageW(window,WM_CHAR,c,0);
+        if(!click(515,80)) return fail_view(305);
+        if(!frames(16) || !checkpoint_load_group_servers(local_directory/L"servers.sqlite3",servers,error) ||
+           servers.size()!=4 || !servers.count(manual) || !servers.at(manual).favorite || pings(0x7f000033,27015)!=1) return fail_view(305);
+        if(!click(360,80)) return fail_view(306);
+        for(wchar_t c:std::wstring(L"127.0.0.51:99999")) SendMessageW(window,WM_CHAR,c,0);
+        SendMessageW(window,WM_KEYDOWN,VK_RETURN,1); device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_KEYUP,VK_RETURN,0);
+        if(!frames(4) || !checkpoint_load_group_servers(local_directory/L"servers.sqlite3",servers,error) || servers.size()!=4) return fail_view(306);
+        if(!click(220,117) || !frames(4) || inspect_browser(0)!=2 ||
+           inspect_browser(1)!=static_cast<std::uint64_t>(lobbyscreening::ServerSortColumn::Played) || !inspect_browser(2) ||
+           inspect_browser(3)!=current || inspect_browser(4)!=0) return fail_view(307);
+        if(!click(335,80) || !click(315,112) || !frames(4) || inspect_browser(2) || inspect_browser(3)!=earliest) return fail_view(308);
+        if(!click(220,117) || !frames(3) || !inspect_browser(2) || inspect_browser(3)!=current) return fail_view(313);
+        if(!click(120,117) || !click(220,117) || !frames(4) || !inspect_browser(2) || inspect_browser(3)!=current) return fail_view(309);
+        if(!click(300,133) || !frames(3) || inspect_browser(1)==static_cast<std::uint64_t>(lobbyscreening::ServerSortColumn::Played)) return fail_view(310);
+        if(!click(335,80) || !click(315,96) || !frames(4) || !inspect_browser(2) || inspect_browser(3)!=current) return fail_view(311);
+        if(!checkpoint_load_group_servers(local_directory/L"servers.sqlite3",servers,error) || servers.at(current).played_at!=visited_at || pings(0x7f000032,27015)!=1) return fail_view(312);
+        device->Release(); d3d->Release(); DestroyWindow(window);
+        std::error_code cleanup; std::filesystem::remove_all(test_directory,cleanup);
+        return 0;
+    }
+    if(channel_entry_test) {
+        using namespace lobbyscreening;
+        const auto steam=LoadLibraryW(argv[5]); if(!steam) return fail_view(380);
+        fixture_room=reinterpret_cast<void (__cdecl*)(bool,bool)>(GetProcAddress(steam,"FakeSteamNativeRoom"));
+        const auto control=reinterpret_cast<void (__cdecl*)(int,std::uint64_t)>(GetProcAddress(module,"ChannelFixtureControl"));
+        const auto inspect=reinterpret_cast<std::uint64_t (__cdecl*)(int)>(GetProcAddress(module,"ChannelFixtureInspect"));
+        const auto pump_steam=reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam,"FakeSteamPump"));
+        const auto kick=reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam,"FakeSteamRoomKick"));
+        if(!control || !inspect || !fixture_room || !pump_steam || !kick) return fail_view(381);
+        const auto frames=[&](int count) {
+            for(int frame=0;frame<count;++frame) { pump(); pump_steam(); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return false; Sleep(20); }
+            return true;
+        };
+        const auto phase=[&](EntryPhase value) {return inspect(0)==static_cast<unsigned>(value);};
+        const auto until=[&](auto ready,int limit=180) { for(int i=0;i<limit;++i) {if(!frames(1)) return false; if(ready()) return true;} return false; };
+        const std::uint64_t first=109775241300000123ULL,second=first+1;
+        const auto start=[&](std::uint64_t lobby) {
+            const auto joins=fixture_channel_joins; control(1,lobby);
+            return until([&]{return fixture_channel_joins>joins;},80) && phase(EntryPhase::Lobby) && inspect(3);
+        };
+        const auto waiting=[&](std::uint64_t lobby) {
+            fixture_game.available=fixture_game.native_available=true; fixture_game.native_session=1234;
+            fixture_game.identity.native_lobby=lobby; fixture_game.native_state=2; fixture_game.native_host=false;
+            fixture_game.native_game_started=false; fixture_game.signon=0; fixture_game.identity.channel=0;
+            fixture_game.background=fixture_game.loopback=false; fixture_game.native_gameplay=HostProfile{};
+            return until([&]{return phase(EntryPhase::Map);},50);
+        };
+        const auto playing=[&](std::uint64_t lobby,bool metrics=true) {
+            fixture_game.native_session=1234; fixture_game.native_state=7; fixture_game.native_game_started=true;
+            fixture_game.identity.native_lobby=lobby; fixture_game.signon=6; fixture_game.identity.channel=9000;
+            fixture_game.identity.created+=1.; fixture_game.identity.server={0x7f000064,27015};
+            fixture_game.map="maps/c1m1_hotel.bsp"; fixture_game.ping_ms=30.;
+            fixture_game.loss=metrics?std::optional<double>(.01):std::nullopt;
+            fixture_game.choke=metrics?std::optional<double>(.01):std::nullopt;
+            return until([&]{return phase(EntryPhase::Quality);},50);
+        };
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(382); control(4,0);
+        const auto capture=[&](const wchar_t* name) {
+            std::vector<std::uint32_t> pixels; UINT width=0,height=0;
+            return capture_pixels(device,pixels,width,height) && save_capture(name,pixels,width,height);
+        };
+        if(!click(1230,10) || !frames(3) || !inspect(5) || !capture(L"channel-help-preview.bmp")) return fail_view(407);
+        const auto first_tip=inspect(6);
+        if(!click(1230,10) || !frames(3) || inspect(6)==first_tip || !inspect(5)) return fail_view(408);
+        if(!click(1080,222) || !frames(3) || inspect(5)) return fail_view(409);
+        // All three stages stay open past the old timeout settings. No
+        // countdown can finish monitoring; real absence disables both actions.
+        for(int step=0;step<3;++step) {
+            if(!start(first)) return fail_view(383+step);
+            if(!frames(65) || !phase(EntryPhase::Lobby) || inspect(7)!=0 || !inspect(3)) return fail_view(390+step);
+            const auto before_disabled=fixture_channel_joins; control(3,0); control(2,0);
+            if(!frames(5) || !phase(EntryPhase::Lobby) || fixture_channel_joins!=before_disabled || !inspect(3)) return fail_view(393+step);
+            if(!waiting(first) || inspect(7)!=3) return fail_view(386+step);
+            if(step && (!frames(65) || !phase(EntryPhase::Map) || inspect(7)!=3 || !inspect(3))) return fail_view(389);
+            if(step==2 && (!playing(first,false) || !frames(65) || !phase(EntryPhase::Quality) || inspect(7)!=3 || !inspect(3))) return fail_view(411);
+            if(step==1) {
+                // Explicit Leave disables repeated clicks immediately.
+                control(2,0);
+                if(inspect(7)!=0 || !until([&]{return phase(EntryPhase::Cancelled);}) || !inspect(3)) return fail_view(412);
+            } else {
+                // The player leaves in the game. No button may reconnect the
+                // old target or send another disconnect after detection.
+                HostingFixtureDisconnect();
+                if(!until([&]{return phase(EntryPhase::Cancelled);}) || inspect(7)!=0 || !inspect(3)) return fail_view(413);
+                const auto joins=fixture_channel_joins,disconnects=fixture_disconnects;
+                control(3,0); control(2,0);
+                if(!frames(5) || fixture_channel_joins!=joins || fixture_disconnects!=disconnects || inspect(3)!=1) return fail_view(414);
+            }
+        }
+        // Same ID restarts, another ID replaces it, and old-target evidence is ignored.
+        control(6,0); if(!start(first) || !waiting(first)) return fail_view(396);
+        const auto old_disconnects=fixture_disconnects;
+        if(!start(first) || fixture_disconnects<=old_disconnects || !waiting(first)) return fail_view(397);
+        if(!capture(L"channel-entry-preview.bmp")) return fail_view(410);
+        if(!start(second) || fixture_channel_target!=second) return fail_view(398);
+        fixture_game.native_session=1234; fixture_game.identity.native_lobby=first; fixture_game.native_state=2;
+        if(!frames(8) || !phase(EntryPhase::Lobby) || !inspect(3)) return fail_view(399);
+        if(!waiting(second)) return fail_view(400);
+        const auto joins_before_skip=fixture_channel_joins,disconnects_before_skip=fixture_disconnects;
+        control(3,0); if(!frames(5) || !phase(EntryPhase::Skipped) || inspect(3) ||
+            fixture_channel_joins!=joins_before_skip || fixture_disconnects!=disconnects_before_skip) return fail_view(401);
+        // Quality remains informational even when all metrics are healthy;
+        // Skip preserves the current game connection and closes only the UI.
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(402); control(4,0);
+        if(!start(first) || !waiting(first) || !playing(first)) return fail_view(403);
+        if(!frames(65) || !phase(EntryPhase::Quality) || !inspect(3) || !fixture_game.identity.channel) return fail_view(404);
+        const auto before_quality_skip=fixture_disconnects;
+        control(3,0);
+        if(!frames(5) || !phase(EntryPhase::Skipped) || inspect(3) || inspect(7)!=1 ||
+            fixture_disconnects!=before_quality_skip || !fixture_game.identity.channel) return fail_view(415);
+        HostingFixtureDisconnect();
+        if(!until([&]{return phase(EntryPhase::Cancelled);}) || inspect(7)!=0) return fail_view(416);
+        // Steam's explicit membership loss also disables actions after Skip,
+        // even if native waiting-room fields have not caught up yet.
+        if(!frames(12) || !start(first)) return fail_view(417);
+        fixture_room(true,false);
+        if(!waiting(first) || !frames(65)) return fail_view(417);
+        control(3,0); if(!frames(5) || !phase(EntryPhase::Skipped) || inspect(7)!=1) return fail_view(418);
+        kick();
+        if(!until([&]{return phase(EntryPhase::Cancelled);}) || inspect(7)!=0) return fail_view(419);
+        HostingFixtureDisconnect(); if(!frames(12)) return fail_view(405);
+        const auto normal_joins=fixture_channel_joins; control(5,second);
+        if(!frames(5) || inspect(3) || fixture_channel_joins!=normal_joins+1) return fail_view(406);
+        device->Release(); d3d->Release(); DestroyWindow(window);
+        std::error_code cleanup; std::filesystem::remove_all(test_directory,cleanup); return 0;
+    }
+    if(search_schedule_test) {
+        const auto steam=LoadLibraryW(argv[5]); if(!steam) return fail_view(370);
+        const auto control=reinterpret_cast<void (__cdecl*)(int)>(GetProcAddress(module,"HostingFixtureControl"));
+        const auto lobby_requests=reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam,"FakeSteamRequests"));
+        const auto server_requests=reinterpret_cast<int (__cdecl*)()>(GetProcAddress(steam,"FakeServersRequests"));
+        const auto steam_pump=reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam,"FakeSteamPump"));
+        const auto server_pump=reinterpret_cast<void (__cdecl*)()>(GetProcAddress(steam,"FakeServersPump"));
+        if(!control || !lobby_requests || !server_requests || !steam_pump || !server_pump) return fail_view(371);
+        const auto frames=[&](int count) {
+            for(int frame=0;frame<count;++frame) {
+                pump(); steam_pump(); server_pump();
+                if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return false;
+                Sleep(20);
+            }
+            return true;
+        };
+        control(10); if(!frames(8)) return fail_view(372);
+        auto before=lobby_requests(); control(30);
+        const auto lobby_start=GetTickCount64();
+        if(!frames(8) || lobby_requests()<=before || GetTickCount64()-lobby_start>=1000) return fail_view(373);
+        control(32); if(!frames(15)) return fail_view(374);
+        before=server_requests(); control(31);
+        const auto server_start=GetTickCount64();
+        if(!frames(8) || server_requests()<=before || GetTickCount64()-server_start>=1000) return fail_view(375);
+        control(32);
+        device->Release(); d3d->Release(); DestroyWindow(window);
+        std::error_code cleanup; std::filesystem::remove_all(test_directory,cleanup);
+        return 0;
+    }
     if (hosting_test) {
         HMODULE steam=LoadLibraryW(argv[5]); if(!steam) return fail_view(220);
         fixture_room=reinterpret_cast<void (__cdecl*)(bool,bool)>(GetProcAddress(steam,"FakeSteamNativeRoom"));
@@ -332,6 +540,98 @@ int wmain(int argc, wchar_t** argv) {
             for(int i=0;i<count;++i) { pump(); steam_pump(); servers_pump(); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return false; Sleep(20); }
             return true;
         };
+        if(recovery_test) {
+            using namespace lobbyscreening;
+            const auto until=[&](auto ready,int limit=450) {
+                for(int i=0;i<limit;++i) { if(!frames(1)) return false; if(ready()) return true; }
+                return false;
+            };
+            const auto setup=[&](const char* type,bool finite) {
+                if(inspect()&16) {
+                    control(100+static_cast<int>(inspect()&1024?HostTaskAction::StopOnly:HostTaskAction::CancelSearch));
+                    if(!until([&]{return !(inspect()&16);})) return false;
+                }
+                fixture_sampling_gap=false; fixture_packets=true; fixture_silent_start=false;
+                fixture_hold_search_failure=false; fixture_create_failures=fixture_start_failures=0;
+                HostingFixtureDisconnect(); if(!frames(12)) return false;
+                control(1); if(!until([&]{return (inspect()&12)==12;})) return false;
+                fixture_game.native_gameplay->server_type=type;
+                control(13); control(21); control(5); if(!frames(60)) return false;
+                control(finite?11:12); if(!frames(8)) return false;
+                const auto before=fixture_starts; control(2);
+                return until([&]{return fixture_starts>before && (inspect()&16);});
+            };
+            const auto enter_target=[&](int signon,bool missing_metrics=false) {
+                const auto key=queue(0);
+                fixture_game.native_game_started=true; fixture_game.native_state=7;
+                fixture_game.signon=signon; fixture_game.background=fixture_game.loopback=false;
+                fixture_game.identity.channel=8000; fixture_game.identity.created+=1.;
+                fixture_game.identity.server={static_cast<std::uint32_t>(key>>16),static_cast<std::uint16_t>(key)};
+                fixture_game.map=signon==6?"maps/c1m1_hotel.bsp":"";
+                fixture_game.ping_ms=40.; fixture_game.loss=.01; fixture_game.choke=.01;
+                if(missing_metrics) { fixture_game.loss.reset(); fixture_game.choke.reset(); }
+                return frames(8);
+            };
+            // In every phase: lobby first, then next target. Failed recreation
+            // preserves the frozen queue and cannot report exhaustion early.
+            for(int phase=0;phase<4;++phase) {
+                if(!setup(phase%2?"dedicated":"group",true) || queue(1)!=2) return fail_view(330+phase);
+                const auto target=queue(0),count=queue(2);
+                if(phase>0 && !enter_target(phase==1?1:phase==2?2:6)) return fail_view(334+phase);
+                const auto starts=fixture_starts,creates=fixture_creates;
+                if(phase==2) fixture_create_failures=2;
+                HostingFixtureDisconnect();
+                if(!until([&]{return fixture_creates>creates;})) return fail_view(338+phase);
+                if(queue(0)!=target || !(inspect()&16) || queue(2)!=count) return fail_view(342+phase);
+                if(!until([&]{return fixture_starts>starts && queue(0)!=target;}) || !(inspect()&16) ||
+                   queue(1)!=2 || queue(2)!=count || (inspect()&256) || (phase==2 && fixture_creates<creates+3)) return fail_view(346+phase);
+                // The final server fails. Main/compact success-close preferences
+                // do not override final failure: reopen main in a restored lobby.
+                if(inspect()&1) control(10);
+                fixture_game.native_search_failed=true;
+                if(!until([&]{return !(inspect()&16);}) || (inspect()&13)!=13 || (inspect()&2) ||
+                   queue(4)!=static_cast<unsigned>(HostMatchPhase::Exhausted)) return fail_view(350+phase);
+            }
+            // A permanently unknown sampler first executes cleanup. When it
+            // returns, the existing task resumes without a manual decision.
+            if(!setup("group",true)) return fail_view(354);
+            const auto unknown_target=queue(0); const auto unknown_starts=fixture_starts,unknown_disconnects=fixture_disconnects;
+            fixture_sampling_gap=true;
+            if(!until([&]{return fixture_disconnects>unknown_disconnects;}) || !(inspect()&16) || (inspect()&256)) return fail_view(355);
+            fixture_sampling_gap=false;
+            if(!until([&]{return fixture_starts>unknown_starts && queue(0)!=unknown_target;}) || !(inspect()&16)) return fail_view(356);
+            // Insufficient quality metrics and loading timeout both trigger the
+            // same automatic recovery, rather than waiting for ContinuePlaying.
+            for(bool missing_quality:{false,true}) {
+                if(!setup("group",true) || !enter_target(missing_quality?6:2,missing_quality)) return fail_view(357);
+                const auto key=queue(0); const auto before=fixture_starts;
+                if(missing_quality) { fixture_game.loss.reset(); fixture_game.choke.reset(); }
+                if(!until([&]{return fixture_starts>before && queue(0)!=key;}) || !(inspect()&16) || (inspect()&256)) return fail_view(358);
+            }
+            // Both unrestricted modes restart repeatedly. No finite queue or
+            // total-duration failure is introduced by unknown/search errors.
+            for(const char* type:{"official","dedicated"}) {
+                if(!setup(type,false)) return fail_view(359);
+                for(int attempt=0;attempt<3;++attempt) {
+                    const auto before=fixture_starts;
+                    if(attempt==1) {
+                        fixture_game.native_state=4; // Native handover stopped making progress.
+                    } else fixture_game.native_search_failed=true;
+                    if(!until([&]{return fixture_starts>before;}) || !(inspect()&16) || (inspect()&256)) return fail_view(360+attempt);
+                }
+            }
+            // Cancellation during recovery invalidates the pending work. It
+            // must not restart after a delayed creation/connection result.
+            HostingFixtureDisconnect();
+            if(!frames(3)) return fail_view(363);
+            control(100+static_cast<int>(HostTaskAction::CancelSearch));
+            if(!until([&]{return !(inspect()&16);})) return fail_view(364);
+            const auto final_starts=fixture_starts;
+            if(!frames(80) || fixture_starts!=final_starts || !(inspect()&1)) return fail_view(365);
+            device->Release(); d3d->Release(); DestroyWindow(window);
+            std::error_code cleanup; std::filesystem::remove_all(test_directory,cleanup);
+            return 0;
+        }
         control(1); if(!frames(15) || (inspect()&77)!=77 || queue(5)!=500000) return fail_view(222); // Main + room + host + rendered room; no layout drift.
         control(4); if(!frames(5) || !(inspect()&128)) return fail_view(223);
         fixture_game.native_host=false; fixture_game.native_session=2345; fixture_room(true,false);
@@ -350,25 +650,25 @@ int wmain(int argc, wchar_t** argv) {
         if(!frames(65) || !(inspect()&16) || queue(0)==first_target || queue(2)!=frozen_count) return fail_view(234);
         control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
         if(!frames(12) || (inspect()&16) || !(inspect()&1)) return fail_view(235);
-        // Native handover has no cancellable search and no owned transport yet.
-        // Pause after bounded waiting instead of repeatedly sending Cancel.
+        // Transient permission ambiguity never removes the normal buttons or
+        // blocks a player's cancellation during the synchronization grace.
         fixture_game.native_gameplay->server_type="official"; if(!frames(8)) return fail_view(236);
         control(2); if(!frames(8) || !(inspect()&16)) return fail_view(236);
-        fixture_room(true,false); // Steam and native disagree about permission.
+        fixture_room(true,false);
         const auto cancels_before_permission=fixture_cancels;
-        if(!frames(8) || !(inspect()&256) || fixture_cancels!=cancels_before_permission || fixture_disconnects) return fail_view(239);
-        control(100+static_cast<int>(lobbyscreening::HostTaskAction::DisconnectAndStop));
-        if(!frames(8) || !(inspect()&256) || fixture_cancels!=cancels_before_permission || fixture_disconnects) return fail_view(250); // Disallowed actions are rejected by the controller too.
+        if(!frames(8) || !(inspect()&16) || (inspect()&256)) return fail_view(239);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(12) || (inspect()&16) || fixture_cancels<=cancels_before_permission) return fail_view(250);
         fixture_room(true,true);
-        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
         fixture_game.native_state=2; if(!frames(8)) return fail_view(239);
         control(2); if(!frames(8) || !(inspect()&16)) return fail_view(236);
         fixture_game.native_state=4; if(!frames(8)) return fail_view(236);
         const auto cancels_before_handover=fixture_cancels;
+        const auto disconnects_before_handover=fixture_disconnects;
         control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
-        if(!frames(265) || !(inspect()&256) || fixture_cancels!=cancels_before_handover) return fail_view(237);
-        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
-        if(!frames(8) || (inspect()&16) || !(inspect()&1) || fixture_game.native_state!=4) return fail_view(238);
+        if(!frames(15) || (inspect()&16) || fixture_cancels!=cancels_before_handover || fixture_disconnects!=disconnects_before_handover+1) return fail_view(237);
+        fixture_disconnects=0;
+        control(1); if(!frames(15)) return fail_view(238);
         fixture_game.native_state=2;
         fixture_game.native_gameplay->server_type="local"; if(!frames(8)) return fail_view(228);
         control(3); control(2); if(!frames(8) || !(inspect()&16)) return fail_view(228);
@@ -423,19 +723,21 @@ int wmain(int argc, wchar_t** argv) {
         control(1); if(!frames(15)) return fail_view(246);
         fixture_game.native_gameplay->server_type="group"; control(3); if(!frames(8)) return fail_view(246);
         control(2); if(!frames(8) || !play_target()) return fail_view(246);
-        fixture_game.identity.server.ip^=1; fixture_game.identity.created+=1.; // Same lobby, unrelated target.
-        if(!frames(8) || !(inspect()&256) || fixture_disconnects!=disconnects_before_stop+2) return fail_view(248);
-        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
-        if(!frames(8) || (inspect()&16) || !fixture_game.identity.channel) return fail_view(248);
+        const auto mismatch_target=queue(0);
+        fixture_game.identity.server.ip^=1; fixture_game.identity.created+=1.; // Unknown current target recovers automatically.
+        if(!frames(145) || !(inspect()&16) || queue(0)==mismatch_target || fixture_disconnects!=disconnects_before_stop+3) return fail_view(248);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(12) || (inspect()&16)) return fail_view(248);
         fixture_game.native_game_started=false; fixture_game.native_state=2; fixture_game.signon=0;
         fixture_game.identity.channel=0; fixture_game.map.clear(); if(!frames(8)) return fail_view(249);
         control(2); if(!frames(8) || !play_target()) return fail_view(249);
         control(100+static_cast<int>(lobbyscreening::HostTaskAction::Close));
-        if(!frames(8) || (inspect()&19) || !fixture_game.identity.channel || fixture_disconnects!=disconnects_before_stop+2) return fail_view(247);
+        if(!frames(8) || (inspect()&19) || !fixture_game.identity.channel || fixture_disconnects!=disconnects_before_stop+3) return fail_view(247);
         control(10); // User reopens the plugin; inactive background work is intentionally slow.
         HostingFixtureDisconnect(); if(!frames(12)) return fail_view(251);
         control(1); if(!frames(15) || !fixture_game.native_gameplay) return fail_view(251);
         fixture_game.native_gameplay->server_type="local"; if(!frames(8)) return fail_view(251);
+        control(19); // Leave wall-clock room for slow D3D hosts; still verify one shared deadline.
         const auto retry_base=fixture_starts;
         fixture_start_failures=2; fixture_start_times.clear(); control(2);
         if(!frames(130) || !(inspect()&16) || fixture_starts!=retry_base+3 || fixture_start_times.size()!=3) return fail_view(252);
@@ -448,15 +750,18 @@ int wmain(int argc, wchar_t** argv) {
         fixture_sampling_gap=false;
         if(!frames(8) || !(inspect()&16) || (inspect()&256) || queue(3)>=before_gap-3000) return fail_view(264); // Resume only from fresh evidence, preserving the deadline.
         control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelPlugin)); if(!frames(8)) return fail_view(255);
+        control(20);
         fixture_game.native_state=2; fixture_game.native_gameplay->server_type="official";
         fixture_start_failures=1; fixture_failure=lobbyscreening::NativeFailure::Unavailable;
         if(!frames(8)) return fail_view(255); control(2);
-        if(!frames(15) || (inspect()&16) || !(inspect()&1)) return fail_view(256); // Early session=0 failures must terminate, not disappear.
+        if(!frames(160) || !(inspect()&16) || (inspect()&256)) return fail_view(256); // Early failures enter recovery, not final failure.
         fixture_failure=lobbyscreening::NativeFailure::Retry;
-        fixture_silent_start=true; control(2); const auto silent_starts=fixture_starts;
-        if(!frames(225) || !(inspect()&256) || fixture_starts!=silent_starts+1) return fail_view(257); // No duplicate Start while native acceptance is unknown.
-        control(100+static_cast<int>(lobbyscreening::HostTaskAction::StopOnly));
-        if(!frames(8) || (inspect()&16)) return fail_view(258);
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(12) || (inspect()&16)) return fail_view(256);
+        fixture_silent_start=true; const auto silent_starts=fixture_starts; control(2);
+        if(!frames(370) || (inspect()&256) || !(inspect()&16) || fixture_starts<silent_starts+2) return fail_view(257); // Unknown acceptance is recovered and retried serially.
+        control(100+static_cast<int>(lobbyscreening::HostTaskAction::CancelSearch));
+        if(!frames(12) || (inspect()&16)) return fail_view(258);
         // An explicit no-server failure must recover even if the transient
         // search state was never sampled, with no endpoint or network reply.
         for(bool finite:{false,true}) {
@@ -527,6 +832,8 @@ int wmain(int argc, wchar_t** argv) {
                 else if(!(inspect()&1)) return fail_view(285);
             }
         }
+        // Confirmed manual actions keep their semantics while a task is
+        // active; unknown transports are now covered by the recovery fixture.
         // Start remembers the complete accepted profile, not the draft from
         // creation or later settings edits. Reload the files to model a restart.
         HostingFixtureDisconnect(); if(!frames(12)) return fail_view(292);

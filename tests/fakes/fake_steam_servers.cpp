@@ -16,6 +16,7 @@ int query_serial = 0, requests = 0, cancelled = 0, max_queries = 0, scenario = 0
 bool filters_ok = true, ports_ok = true;
 struct Favorite { std::uint32_t flags=0; std::uint16_t port=0,query=0; };
 std::map<std::uint32_t,Favorite> favorites;
+std::map<std::uint64_t,int> ping_requests;
 SteamServerItem item(int index) {
     SteamServerItem s; s.ip = 0x7f000001 + index; s.connection_port = 27015; s.query_port = 27016;
     s.ping = 25 + index; s.responded = true; s.players = 1; s.capacity = 4;
@@ -23,7 +24,8 @@ SteamServerItem item(int index) {
     sprintf_s(s.name, "测试组服务器 %d", index); return s;
 }
 int query(int kind, void* callback, std::uint32_t ip, std::uint16_t port) {
-    ports_ok = ports_ok && port == 27016;
+    ports_ok = ports_ok && port>0;
+    if(kind==0) ++ping_requests[(static_cast<std::uint64_t>(ip)<<16)|port];
     const int id = ++query_serial; queries[id] = {kind, callback, ip, port};
     max_queries = (std::max)(max_queries, static_cast<int>(queries.size())); return id;
 }
@@ -55,6 +57,7 @@ __declspec(dllexport) int __cdecl SteamAPI_ISteamMatchmakingServers_PlayerDetail
 __declspec(dllexport) void __cdecl SteamAPI_ISteamMatchmakingServers_CancelServerQuery(void*, int id) { queries.erase(id); ++cancelled; }
 __declspec(dllexport) void __cdecl FakeServersScenario(int value) { scenario = value; }
 __declspec(dllexport) int __cdecl FakeServersRequests() { return requests; }
+__declspec(dllexport) int __cdecl FakeServersPingRequests(std::uint32_t ip,std::uint16_t port) { return ping_requests[(static_cast<std::uint64_t>(ip)<<16)|port]; }
 __declspec(dllexport) int __cdecl FakeServersPending() { return static_cast<int>(queries.size()); }
 __declspec(dllexport) int __cdecl FakeServersMaxPending() { return max_queries; }
 __declspec(dllexport) int __cdecl FakeServersCancelled() { return cancelled; }
@@ -72,7 +75,15 @@ __declspec(dllexport) void __cdecl FakeServersPump() {
     auto ready = std::move(queries); queries.clear();
     for (const auto& pair : ready) {
         const auto& q = pair.second;
-        if (!q.kind) { auto s = item(static_cast<int>(q.ip - 0x7f000001)); s.ping += 10; static_cast<ServerPingResponse*>(q.callback)->ServerResponded(s); }
+        if (!q.kind) {
+            auto* response=static_cast<ServerPingResponse*>(q.callback);
+            if(scenario==3) response->ServerFailedToRespond();
+            else {
+                auto s=item(static_cast<int>(q.ip-0x7f000001)); s.ping+=10;
+                s.connection_port=q.port==27016?27015:q.port; s.query_port=q.port;
+                response->ServerResponded(s);
+            }
+        }
         else if (q.kind == 1) {
             auto* c = static_cast<ServerRulesResponse*>(q.callback); c->RulesResponded("mp_gamemode","coop"); c->RulesResponded("z_difficulty","hard"); c->RulesRefreshComplete();
         } else { auto* c = static_cast<ServerPlayersResponse*>(q.callback); c->AddPlayerToList("测试玩家", 12, 30); c->PlayersRefreshComplete(); }

@@ -207,6 +207,17 @@ std::string endpoint_text(const ServerEndpoint& endpoint) {
            std::to_string((endpoint.ip >> 8) & 255) + "." + std::to_string(endpoint.ip & 255) + ":" + std::to_string(endpoint.port);
 }
 
+std::optional<ServerEndpoint> ServerHistoryTracker::observe(const GameConnectionSnapshot& game,std::uint64_t now) {
+    // Hidden idle polling is every two seconds. Missing/stale samples must not
+    // reset the visit and turn one connection into repeated history/refresh jobs.
+    if(!game.available || now<game.sampled_ms || now-game.sampled_ms>2500) return {};
+    if(game.disconnected() || game.background || game.playback || game.loopback) { connection_.reset(); return {}; }
+    if(!game.identity.channel || !game.identity.server.valid() || game.signon<1 || game.signon>6) return {};
+    if(connection_ && connection_->same_transport(game.identity)) return {};
+    connection_=game.identity;
+    return game.identity.server;
+}
+
 bool may_disconnect(const GameConnectionSnapshot& current, const ConnectionIdentity& expected, std::uint64_t now) {
     return current.fresh(now) && !current.background && !current.playback && !current.loopback &&
            current.signon >= 1 && expected.channel && expected.server.valid() && current.identity == expected;
@@ -280,7 +291,10 @@ MatchObservation MatchConnectionTracker::observe(const GameConnectionSnapshot& s
         target_ = snapshot.identity;
         last_bytes_ = snapshot.received_bytes;
     }
-    if (!target_ || !(snapshot.identity == *target_) || !lobby_entered || (!native_match && !endpoint_match)) return observation;
+    if (!target_ || !snapshot.identity.same_transport(*target_) || !lobby_entered || (!native_match && !endpoint_match)) return observation;
+    // The same channel can learn its native lobby ID after the handshake. Its
+    // transport is unchanged; keep disconnect guards aligned with fresh metadata.
+    target_=snapshot.identity;
     observation.target_confirmed = true;
     observation.connection = snapshot.signon == 6 ? ConnectionState::Playing :
                              snapshot.signon >= 2 ? ConnectionState::Loading : ConnectionState::Connecting;

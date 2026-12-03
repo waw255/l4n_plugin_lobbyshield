@@ -14,7 +14,9 @@ int wmain(int argc, wchar_t** argv) {
     auto maximum = reinterpret_cast<int (__cdecl*)()>(GetProcAddress(library, "FakeServersMaxPending"));
     auto valid = reinterpret_cast<bool (__cdecl*)()>(GetProcAddress(library, "FakeServersValid"));
     auto favorite_flags=reinterpret_cast<std::uint32_t(__cdecl*)(std::uint32_t)>(GetProcAddress(library,"FakeServersFavoriteFlags"));
-    assert(pump && scenario && requests && pending && maximum && valid);
+    auto ping_requests=reinterpret_cast<int(__cdecl*)(std::uint32_t,std::uint16_t)>(GetProcAddress(library,"FakeServersPingRequests"));
+    auto cancelled=reinterpret_cast<int(__cdecl*)()>(GetProcAddress(library,"FakeServersCancelled"));
+    assert(pump && scenario && requests && pending && maximum && valid && favorite_flags && ping_requests && cancelled);
     const auto directory = std::filesystem::temp_directory_path() / (L"LobbyScreeningServersAPI-" + std::to_wstring(GetCurrentProcessId()));
     {
         ServerGroupService service(directory, clock_now);
@@ -27,10 +29,16 @@ int wmain(int argc, wchar_t** argv) {
         assert(service.search()); service.tick();
         for (int i = 0; i < 10 && service.searching(); ++i) { pump(); now += 300; service.tick(); }
         assert(!service.searching() && service.records().size() == 7 && requests() > 1 && valid());
+        assert(service.search(ServerSource::Internet)); service.tick();
+        const auto before_completed_batch=requests(); pump(); service.tick();
+        now+=249; service.tick(); assert(service.searching() && requests()==before_completed_batch);
+        ++now; service.tick(); assert(!service.searching() && requests()==before_completed_batch);
+        assert(service.clear(ServerSource::Internet));
         std::vector<std::uint64_t> keys; for (const auto& item : service.records()) keys.push_back(item.first);
         assert(service.refresh(keys)); service.tick(); assert(pending() == 4);
         for (int i = 0; i < 5 && service.refreshing(); ++i) { pump(); now += 300; service.tick(); }
         assert(!service.refreshing() && service.refresh_done() == 7 && maximum() == 4 && valid());
+        for(const auto key:keys) assert(ping_requests(service.records().at(key).ip,27016)==1);
         assert(service.refresh({keys[0]}, true)); now += 300; service.tick(); pump(); service.tick();
         const auto& server = service.records().at(keys[0]);
         assert(server.rules_known && server.players_known && server.rules.at("z_difficulty") == "hard" && server.player_list[0].name == "测试玩家");
@@ -87,6 +95,52 @@ int wmain(int argc, wchar_t** argv) {
       assert(!std::filesystem::exists(directory/L"temp"/L"favorites-clear.sqlite3"));
     }
     {
+        ServerGroupService service(directory/L"manual-favorites",clock_now);
+        const auto key=(0x7f000032ULL<<16)|27015;
+        const auto failed_key=(0x7f000033ULL<<16)|27015;
+        const auto other_port=(0x7f000032ULL<<16)|27017;
+        const auto history_key=(0x7f000034ULL<<16)|27015;
+        for(const char* invalid:{"","127.0.0.50","127.0.0.50:0","127.0.0.50:65536","127.0.0.500:27015","0.0.0.0:27015"})
+            assert(!service.add_favorite(invalid) && service.records().empty());
+        assert(service.add_favorite(" 127.0.0.50:27015 \r\n")==key);
+        assert(service.records().size()==1 && service.records().at(key).favorite && service.records().at(key).played_at.empty());
+        assert(service.records().at(key).sources==server_source_bit(ServerSource::Favorites) && favorite_flags(0x7f000032)==1);
+        assert(service.refreshing()); service.tick(); assert(pending()==1 && ping_requests(0x7f000032,27015)==1);
+        assert(service.add_favorite("127.0.0.50:27015")==key && service.records().size()==1 && service.refresh_total()==1);
+        now+=300; service.tick(); assert(ping_requests(0x7f000032,27015)==1); // In-flight duplicate does not restart.
+        pump(); now+=300; service.tick(); assert(!service.refreshing() && service.records().at(key).responded && !service.records().at(key).name.empty());
+        assert(service.records().at(key).favorite);
+        scenario(3); assert(service.add_favorite("127.0.0.51:27015")==failed_key); service.tick(); pump(); service.tick();
+        assert(service.records().at(failed_key).favorite && !service.records().at(failed_key).responded);
+        assert(!service.records().at(failed_key).error.empty());
+        scenario(0); now+=10000; service.tick(); assert(ping_requests(0x7f000033,27015)==1); // No background retry loop.
+        assert(service.add_favorite("127.0.0.50:27017")==other_port && service.records().size()==3);
+        service.tick(); pump(); now+=300; service.tick();
+        assert(service.records().at(other_port).favorite && service.records().at(other_port).responded);
+        // Recording a connection appends a one-off ping without cancelling the
+        // current detail batch. It does not inherit that batch's player/rule work.
+        assert(service.refresh({key,other_port},true)); service.tick(); assert(pending()==6);
+        const auto cancellations=cancelled();
+        service.record_played(0x7f000034,27015,"");
+        const auto played_at=service.records().at(history_key).played_at;
+        const auto last_played=service.records().at(history_key).last_played;
+        assert(!played_at.empty() && last_played && service.refresh_total()==3 && cancelled()==cancellations);
+        now+=300; service.tick(); assert(pending()==7 && ping_requests(0x7f000034,27015)==1);
+        assert(service.add_favorite("127.0.0.52:27015")==history_key && service.refresh_total()==3 && cancelled()==cancellations);
+        pump(); now+=300; service.tick(); assert(!service.refreshing() && service.refresh_done()==3);
+        const auto& visited=service.records().at(history_key);
+        assert(visited.favorite && visited.played_at==played_at && visited.last_played==last_played && visited.responded);
+        assert(!visited.rules_known && !visited.players_known && visited.sources==(server_source_bit(ServerSource::Favorites)|server_source_bit(ServerSource::History)));
+        assert(service.records().at(key).rules_known && service.records().at(other_port).players_known);
+        now+=10000; service.tick(); assert(pending()==0 && ping_requests(0x7f000034,27015)==1);
+    }
+    {
+        ServerGroupService restored(directory/L"manual-favorites",clock_now); restored.initialize();
+        const auto& visited=restored.records().at((0x7f000034ULL<<16)|27015);
+        assert(visited.favorite && !visited.played_at.empty() && visited.last_played && !visited.name.empty());
+        assert(restored.records().size()==4 && !restored.refreshing());
+    }
+    {
         // Restoring favorites must not resurrect another source cleared during the grace period.
         const auto separate=directory/L"undo-isolation"; GroupServer only; only.ip=0x01020304; only.port=27015;
         only.favorite=true; only.sources=server_source_bit(ServerSource::Favorites)|server_source_bit(ServerSource::History);
@@ -120,6 +174,9 @@ int wmain(int argc, wchar_t** argv) {
         assert(service.records().at(new_key).map=="c1m1_hotel");
         assert(service.records().at((1ULL<<16)|27015).favorite);
         assert(!service.records().at((2ULL<<16)|27015).played_at.empty());
+        assert(service.add_favorite("0.0.23.113:27015"));
+        assert(service.records().size()==5000 && service.records().at((6001ULL<<16)|27015).favorite);
+        assert(service.records().at((1ULL<<16)|27015).favorite && !service.records().at((2ULL<<16)|27015).played_at.empty());
     }
     std::filesystem::remove_all(directory);
     std::cout << "Steam group ABI, batching, deduplication, bounded refresh, query ports, details, cancellation, timeouts and persistence passed\n";

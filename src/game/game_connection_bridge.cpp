@@ -25,10 +25,12 @@ bool GameConnectionBridge::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         sampling_ = false;
     } else if (lparam == 1) {
         ConnectionIdentity expected;
+        bool current=false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (wparam != generation_ || disconnect_status_ != DisconnectStatus::Pending) return true;
             expected = disconnect_target_;
+            current=disconnect_current_;
         }
         const auto sampled = sampler_();
         const auto now = GetTickCount64();
@@ -37,7 +39,8 @@ bool GameConnectionBridge::handle(UINT message, WPARAM wparam, LPARAM lparam) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (wparam != generation_ || disconnect_status_ != DisconnectStatus::Pending) return true;
             latest_ = sampled;
-            if (sampled.fresh(now) && sampled.disconnected()) result = DisconnectStatus::AlreadyDisconnected;
+            if(current) result=game_session_closed(sampled,now)?DisconnectStatus::AlreadyDisconnected:DisconnectStatus::Pending;
+            else if (sampled.fresh(now) && sampled.disconnected()) result = DisconnectStatus::AlreadyDisconnected;
             else if (may_disconnect(sampled, expected, now)) result = DisconnectStatus::Pending;
         }
         // Source may synchronously wait for rendering during disconnect. Never hold the snapshot
@@ -58,9 +61,19 @@ bool GameConnectionBridge::request_disconnect(const ConnectionIdentity& expected
     std::lock_guard<std::mutex> lock(mutex_);
     if (!window_ || !message_ || disconnect_status_ == DisconnectStatus::Pending) return false;
     disconnect_target_ = expected;
+    disconnect_current_=false;
     ++generation_;
     disconnect_status_ = DisconnectStatus::Pending;
     if (!PostMessageW(window_, message_, generation_, 1)) { disconnect_status_ = DisconnectStatus::Failed; return false; }
+    return true;
+}
+
+bool GameConnectionBridge::request_disconnect_current() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!window_ || !message_ || disconnect_status_==DisconnectStatus::Pending) return false;
+    disconnect_current_=true;
+    ++generation_; disconnect_status_=DisconnectStatus::Pending;
+    if(!PostMessageW(window_,message_,generation_,1)) { disconnect_status_=DisconnectStatus::Failed; return false; }
     return true;
 }
 
@@ -68,6 +81,7 @@ void GameConnectionBridge::cancel_disconnect() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++generation_;
     disconnect_status_ = DisconnectStatus::None;
+    disconnect_current_=false;
 }
 
 DisconnectStatus GameConnectionBridge::disconnect_status() const {

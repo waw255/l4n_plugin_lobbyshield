@@ -61,6 +61,15 @@ struct GameConnectionSnapshot {
     bool native_fresh(std::uint64_t now) const { return native_available && now >= sampled_ms && now - sampled_ms <= 500; }
 };
 
+// Record a real transport as soon as its address is available, including map
+// loading. Repeated samples and native-lobby metadata changes are the same visit.
+class ServerHistoryTracker {
+public:
+    std::optional<ServerEndpoint> observe(const GameConnectionSnapshot& game, std::uint64_t now);
+private:
+    std::optional<ConnectionIdentity> connection_;
+};
+
 using GameMemoryReader = std::function<bool(std::uintptr_t, void*, std::size_t)>;
 struct NativeSessionSnapshot {
     bool available = false;
