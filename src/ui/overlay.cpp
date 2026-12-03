@@ -5,6 +5,7 @@
 #include "game/lobby_context.h"
 #include "ui/input/ime.h"
 #include "core/matching.h"
+#include "core/entry_check.h"
 #include "steam/room.h"
 #include "game/native_lobby.h"
 #include "steam/steam.h"
@@ -13,6 +14,8 @@
 #include "ui/widgets/ui_text.h"
 #include "ui/widgets/ui_tabs.h"
 #include "ui/widgets/ui_list.h"
+#include "ui/widgets/ui_help.h"
+#include "ui/widgets/ui_locale.h"
 #include "ui/widgets/ui_panel.h"
 #include "ui/theme/ui_theme.h"
 #include "ui/theme/theme_background.h"
@@ -97,6 +100,7 @@ float current_scale = 0;
 #ifdef LOBBYSCREENING_UI_FIXTURE
 bool fixture_footer_clipped=false;
 unsigned fixture_host_actions=0;
+unsigned fixture_host_enabled_actions=0;
 #endif
 constexpr char activation_error[] = "无法执行 gameui_activate，请先关闭插件窗口，再按 Esc 打开游戏菜单。";
 
@@ -111,6 +115,13 @@ struct ServerTabView {
 // --- 页面状态 ---
 // 频道搜索、匹配搜索和四种服务器来源独立保存选择与排序，不能借用另一页的结果。
 struct OverlayState {
+    ui_help::State help;
+    bool channel_entry_cleanup=false,channel_entry_launched=false,channel_entry_bypass=false;
+    bool channel_membership_seen=false;
+    std::uint64_t channel_generation=0,channel_enter_generation=0,channel_join_started=0,channel_retry_after=0,channel_server_refresh=0;
+    std::uintptr_t channel_ready_session=0;
+    ServerEndpoint channel_server;
+    std::string channel_action_message;
     ui_panel::CompactState compact_panel;
     bool manual_join_open=false,manual_join_pending=false;
     std::string manual_join_input,manual_join_message;
@@ -121,16 +132,20 @@ struct OverlayState {
     std::vector<std::uint64_t> match_order;
     bool channel_steam_order=false,matching_steam_order=false;
     int page_size_input=1000;
-    std::array<ServerTabView,4> server_views;
+    std::array<ServerTabView,4> server_views=[] {
+        std::array<ServerTabView,4> views;
+        views[static_cast<unsigned>(ServerSource::History)].sort=ServerSortColumn::Played;
+        views[static_cast<unsigned>(ServerSource::History)].descending=true;
+        return views;
+    }();
     int server_source=0, server_tabs_seen=-1, host_tabs_seen=-1;
     bool compact_reset=true, match_quality_started=false, restore_server_pending=false, host_window_closed=false;
     std::uint64_t match_ready_next=0;
     std::uint64_t restore_server_next=0;
     std::uintptr_t match_ready_session=0;
     int match_ready_attempts=0, host_quality_seconds=10;
-    ConnectionIdentity history_connection;
-    std::uint32_t history_bytes=0;
-    bool history_recorded=false;
+    ServerHistoryTracker history_tracker;
+    std::string favorite_address,favorite_add_error;
     FilterConfig config;
     FilterConfig loaded_config;
     std::string loaded_name = "内置默认";
@@ -170,13 +185,14 @@ struct OverlayState {
     std::uint64_t match_selected_id = 0;
     LobbySortColumn match_sort = LobbySortColumn::Id;
     bool match_sort_descending = false;
-    bool host_match_cancel = false, host_match_next = false;
+    bool host_match_next = false;
     bool host_close_after_stop = false, host_success_pending = false;
     bool close_all_pending = false;
     std::uint64_t host_retry_after = 0, host_recovery_started = 0;
     std::uint64_t host_evidence_after = 0;
     std::uint64_t host_unknown_since = 0;
     std::string host_identity_error;
+    std::string host_recovery_reason;
     ServerEndpoint host_previous_native_endpoint;
     bool host_native_attempt_seen = false;
     bool host_waiting_sample = false;
@@ -192,8 +208,6 @@ struct OverlayState {
     std::uint64_t host_match_lobby = 0;
     std::string host_match_message;
     HostProfile host_match_profile;
-    bool host_match_disconnecting = false, host_match_recreating = false;
-    std::uint64_t host_match_disconnect_started = 0;
     MatchProfile match_profile;
     HostProfile create_profile;
     // Defaults are snapshots from accepted user starts, independent of edits
@@ -248,6 +262,8 @@ struct OverlayState {
 
 OverlayState ui;
 MatchSession match_session;
+EntryCheck channel_entry;
+MatchConnectionTracker channel_connection;
 HostServerMatch host_server_match;
 LobbyContextTracker lobby_context;
 bool lobby_is_host() { return lobby_context.context().host(); }
@@ -261,13 +277,14 @@ void close_all_plugin_windows() {
     ui.close_all_pending=true;
     visible.store(false); compact_visible.store(false);
     ui.settings_open=false; ui.manual_join_open=false; ui.manual_join_pending=false;
+    ui.help.open=false;
     capturing_hotkey.store(false); captured_hotkey.store(0);
     if(controller().running()) controller().stop();
     matching_controller().stop(); server_groups().stop_search(); server_groups().stop_refresh();
 }
-void request_host_action(HostTaskAction action,const std::string& reason = {});
+void request_host_action(HostTaskAction action,const std::string& reason = {},bool retry_current = false);
 void complete_host_task(bool success, const std::string& message);
-void pause_host_task();
+void recover_host_task(const std::string& reason,bool retry_current = false);
 
 MatchConnectionTracker match_connection;
 MatchConnectionTracker host_connection;
@@ -302,16 +319,6 @@ GameConnectionBridge game_connection_bridge(overlay_connection_sample, overlay_d
 GameConnectionSnapshot game_connection;
 MatchObservation match_observation;
 NativeLobbyBridge native_lobby_bridge(overlay_native_command);
-
-// Ownership pauses invalidate pending native work as well as its late results.
-// They must never leave a queued disconnect aimed at an unconfirmed connection.
-void pause_host_task() {
-    host_server_match.needs_decision();
-    native_lobby_bridge.set_task_generation(host_server_match.generation());
-    game_connection_bridge.cancel_disconnect();
-    ui.host_action.reset();
-    ui.host_match_cancel=ui.host_match_next=ui.host_match_disconnecting=false;
-}
 
 // --- 输入路由、中文输入与 D3D 初始化 ---
 unsigned int encode_hotkey(const Hotkey& hotkey) {
@@ -571,6 +578,7 @@ bool initialize(IDirect3DDevice9* device) {
     hotkey_code.store(encode_hotkey(app_settings.hotkey));
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    ui_locale::Chinese();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
@@ -827,6 +835,7 @@ void set_overlay_visible(bool show) {
         ui.settings_open = false;
         ui.manual_join_open = false;
         ui.manual_join_pending = false;
+        ui.help.open=false;
         if(ImGui::GetCurrentContext()) ImGui::ClosePopupsOverWindow(nullptr,false);
         capturing_hotkey.store(false);
         captured_hotkey.store(0);
@@ -1102,8 +1111,8 @@ void sort_search_rows(std::vector<LobbyListRow>& rows,const Controller& state,Lo
         return state.catalog().records().at(a.id).search_order<state.catalog().records().at(b.id).search_order;
     });
 }
-void prepare_steam_order_headers(bool steam_order) {
-    if(!steam_order) return;
+void prepare_external_order_headers(bool external_order) {
+    if(!external_order) return;
     auto* table=ImGui::GetCurrentTable();
     for(int column=0;column<table->ColumnsCount;++column) if(table->Columns[column].SortOrder>=0) {
         ImGui::TableSetColumnSortDirection(column,ImGuiSortDirection_None,false); break;
@@ -1290,6 +1299,12 @@ void draw_connection_row() {
             if(old==detail.metadata.end()) detail.metadata.emplace_back(key,value); else old->second=value;
         }
     }
+    if(host_server_match.active()) {
+        const auto& profile=ui.host_match_profile;
+        const std::pair<const char*,std::string> fallback[]={{"Game:campaign",profile.host_campaign},
+            {"Game:mode",profile.mode},{"Game:difficulty",profile.difficulty},{"Options:server",profile.server_type}};
+        for(const auto& item:fallback) if(detail.value(item.first).empty()) detail.metadata.push_back(item);
+    }
     std::string campaign=detail.id?matching_map_title(detail.value("Game:campaign")):"---";
     if(room().lobby() && detail.value("Game:campaign").empty()) campaign=matching_map_title(ui.create_profile.host_campaign);
     else if(detail.id && campaign=="---") campaign=campaign_name(detail);
@@ -1303,18 +1318,27 @@ void draw_connection_row() {
         ImGui::TableSetColumnIndex(1); ui_text::TextDisabled("状态"); ui_text::TextWrapped("%s",detail.id?row.state.c_str():"---");
         ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0); ui_text::TextDisabled("服务器"); ui_text::TextWrapped("%s",detail.id?row.server_type.c_str():"---");
         ImGui::TableSetColumnIndex(1); ui_text::TextDisabled("地图"); ui_text::TextWrapped("%s",fresh&&!game_connection.map.empty()?readable(game_connection.map).c_str():"---");
-        ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0); ui_text::TextDisabled("连接地址");
         const auto key=(static_cast<std::uint64_t>(game_connection.identity.server.ip)<<16)|game_connection.identity.server.port;
-        const auto found=server_groups().records().find(key);
-        if(fresh && found!=server_groups().records().end() && !found->second.name.empty()) ui_text::TextWrapped("%s",server_display_name(found->second).c_str());
-        ui_text::TextWrapped("%s",fresh?endpoint_text(game_connection.identity.server).c_str():"---");
+        // The host task already shows its target above. Keep a separate current
+        // connection only when it differs, so ownership warnings remain clear.
+        if(!host_server_match.active() || !fresh || !key || key!=host_server_match.target()) {
+            ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0); ui_text::TextDisabled("连接地址");
+            const auto found=server_groups().records().find(key);
+            if(fresh && found!=server_groups().records().end() && !found->second.name.empty()) ui_text::TextWrapped("%s",server_display_name(found->second).c_str());
+            ui_text::TextWrapped("%s",fresh?endpoint_text(game_connection.identity.server).c_str():"---");
+        }
         ImGui::EndTable();
     }
     ImGui::Spacing();
     if(ImGui::BeginTable("quality_cards",4,ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV)) {
-        const char* labels[]={"Ping","丢包","阻塞","网络"};
-        const std::string values[]={metric(game_connection.ping_ms,"%.0f ms"),percent(game_connection.loss),percent(game_connection.choke),!network?"---":game_connection.timing_out?"收包超时":game_connection.loopback?"本地连接":"持续收包"};
-        const ImVec4 colors[]={threshold_color(fresh?game_connection.ping_ms:std::nullopt,app_settings.matching.max_ping_ms),threshold_color(fresh?game_connection.loss:std::nullopt,app_settings.matching.max_loss_percent*.01),threshold_color(fresh?game_connection.choke:std::nullopt,app_settings.matching.max_choke_percent*.01),network&&game_connection.timing_out?ui_theme::color("Error"):ui_theme::color("Info")};
+        const bool observing=host_server_match.active() && host_server_match.phase()==HostMatchPhase::Assessing;
+        const auto& smoothed=host_server_match.quality().metrics();
+        const auto ping=observing?smoothed[0].smoothed:game_connection.ping_ms;
+        const auto loss=observing?smoothed[1].smoothed:game_connection.loss;
+        const auto choke=observing?smoothed[2].smoothed:game_connection.choke;
+        const char* labels[]={observing?"平滑 Ping":"Ping","丢包","阻塞","网络"};
+        const std::string values[]={metric(ping,"%.0f ms"),percent(loss),percent(choke),!network?"---":game_connection.timing_out?"收包超时":game_connection.loopback?"本地连接":"持续收包"};
+        const ImVec4 colors[]={threshold_color(fresh?ping:std::nullopt,app_settings.matching.max_ping_ms),threshold_color(fresh?loss:std::nullopt,app_settings.matching.max_loss_percent*.01),threshold_color(fresh?choke:std::nullopt,app_settings.matching.max_choke_percent*.01),network&&game_connection.timing_out?ui_theme::color("Error"):ui_theme::color("Info")};
         ImGui::TableNextRow();
         for(int i=0;i<4;++i) { ImGui::TableSetColumnIndex(i); ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,ImGui::GetColorU32(ui_theme::color("QualityCard"))); ui_text::TextDisabled("%s",labels[i]); ui_text::TextColored(colors[i],"%s",values[i].c_str()); }
         ImGui::EndTable();
@@ -1374,6 +1398,7 @@ void draw_match_status(const Controller& state) {
 // MatchSession 决定状态转换；这里负责调用 Steam/游戏适配器和呈现人工选择。
 void start_matching(Controller& state) {
     if (match_session.active()) return;
+    if(channel_entry.busy()) { ui.match_message="请先结束大厅频道的入厅检查。"; return; }
     if (room().lobby() || ui.host_creating || ui.host_session || native_lobby_bridge.busy()) { ui.match_message = "请先离开创建的大厅。"; return; }
     if (controller().running()) controller().stop();
     if (state.running()) state.stop();
@@ -1476,22 +1501,30 @@ void disconnect_match_target(bool user_requested = false) {
 HostProfile host_local_options(HostProfile profile);
 void update_hosted_lobby(std::uint64_t now) {
     if (auto result = native_lobby_bridge.take_result()) {
+        if(result->entry_generation) {
+            if(result->entry_generation==ui.channel_generation && !result->success) {
+                ui.channel_action_message=result->error.empty()?"原生大厅尚未退出，正在重试。":result->error;
+                if(result->action==NativeLobbyAction::Ready) ui.channel_ready_session=0;
+                ui.channel_retry_after=now+1000;
+            }
+            return;
+        }
         if(result->task_generation && result->task_generation!=host_server_match.generation()) return;
-        if(result->task_generation && result->lobby &&
+        const bool target_command=result->action==NativeLobbyAction::Start || result->action==NativeLobbyAction::GroupStart || result->action==NativeLobbyAction::Update;
+        if(result->task_generation && target_command && result->lobby &&
            (result->lobby!=ui.host_match_lobby || result->requested_session!=ui.host_match_session)) return;
-        if(result->task_generation && result->server.valid() &&
+        if(result->task_generation && target_command && result->server.valid() &&
            ((static_cast<std::uint64_t>(result->server.ip)<<16)|result->server.port)!=host_server_match.target()) return;
-        if(result->task_generation) ui.host_evidence_after=result->completed_ms;
+        if(result->task_generation && !result->success && result->error.empty()) result->error="原生大厅操作失败。";
+        if(result->task_generation) {
+            ui.host_evidence_after=result->completed_ms;
+            ui.host_retry_after=now+1000;
+        }
         if(result->task_generation && !result->success && result->failure!=NativeFailure::Retry) {
             ui.host_creating=false;
-            if(result->failure==NativeFailure::Unavailable) {
-                host_server_match.fail(result->error); complete_host_task(false,result->error);
-            } else {
-                // Wait for a post-call sample: a closed session can be rebuilt,
-                // but a different session/transport must never be taken over.
-                ui.host_identity_error=result->error;
-                ui.host_match_message=result->error+" 正在确认当前原生会话。";
-            }
+            ui.host_identity_error=result->error;
+            ui.host_match_message=result->error+" 正在恢复大厅。";
+            ui.host_retry_after=now+1000;
             return;
         }
         if (result->action == NativeLobbyAction::Create) {
@@ -1548,14 +1581,13 @@ void update_hosted_lobby(std::uint64_t now) {
             if(!result->success) ui.host_match_message=result->error;
         } else if (result->action == NativeLobbyAction::GroupStart || result->action==NativeLobbyAction::Start) {
             if (host_server_match.active() && result->requested_session == ui.host_match_session) {
-                if(ui.host_action || host_server_match.phase()==HostMatchPhase::NeedsDecision) return;
+                if(ui.host_action || host_server_match.phase()==HostMatchPhase::Waiting) return;
                 if (result->success) { host_server_match.started(now); ui.host_match_message = "等待服务器接受原生大厅预约。"; }
                 else { ui.host_match_message=result->error; host_server_match.retry(now); ui.host_retry_after=now+1000; }
             }
         } else if (result->action == NativeLobbyAction::Cancel) {
             if (host_server_match.active() && result->requested_session == ui.host_match_session) {
                 if(result->success) {
-                    ui.host_match_disconnecting=true; ui.host_match_disconnect_started=now;
                     host_server_match.cancel_attempt(now);
                 } else { ui.host_match_message=result->error; ui.host_retry_after=now+1000; }
             }
@@ -1624,19 +1656,168 @@ void connect_match_candidate(bool already_connecting = false) {
     }
 }
 
-bool join_lobby_direct(std::uint64_t id) {
-    if(!id || host_server_match.active() || match_session.active()) return false;
+bool open_lobby_link(std::uint64_t id) {
+#ifdef LOBBYSCREENING_UI_FIXTURE
+    using Join=bool (__cdecl*)(std::uint64_t);
+    auto join=reinterpret_cast<Join>(GetProcAddress(GetModuleHandleW(nullptr),"ChannelFixtureJoin"));
+    if(join) return join(id);
+#endif
     const auto url=lobby_join_url(id);
-    if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32) {
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32;
+}
+bool join_lobby_direct(std::uint64_t id) {
+    if(!id || host_server_match.active() || match_session.active() || channel_entry.busy()) return false;
+    if(!open_lobby_link(id)) {
         ui_message="无法打开 Steam 大厅链接。"; return false;
     }
     controller().stop(); matching_controller().stop(); set_overlay_visible(false); return true;
+}
+
+void invalidate_channel_commands() {
+    native_lobby_bridge.set_entry_generation(++ui.channel_generation);
+    game_connection_bridge.cancel_disconnect();
+}
+void end_channel_check(bool close) {
+    invalidate_channel_commands(); channel_connection.reset();
+    ui.channel_entry_cleanup=false; ui.channel_action_message.clear();
+    if(close) set_overlay_visible(false);
+    else { ui.matching_page=ui.server_group_page=false; set_overlay_visible(true); }
+}
+bool launch_channel_entry(std::uint64_t now) {
+    channel_connection.arm(game_connection,now,channel_entry.lobby());
+    ui.channel_enter_generation=room().enter_generation(); ui.channel_join_started=now;
+    if(!open_lobby_link(channel_entry.lobby())) {
+        channel_entry.fail("无法打开 Steam 大厅链接。"); end_channel_check(false); return false;
+    }
+    ui.channel_entry_launched=true; ui.channel_entry_cleanup=false; ui.channel_server_refresh=0;
+    if(ui.channel_entry_bypass) { channel_entry.skip(); end_channel_check(true); }
+    return true;
+}
+bool join_channel_lobby(std::uint64_t id) {
+    if(!id || host_server_match.active() || match_session.active() || ui.host_creating || ui.host_closing) return false;
+    if(!ui.config.verify_entry && !channel_entry.busy()) return join_lobby_direct(id);
+    const auto now=GetTickCount64();
+    const bool previous=channel_entry.busy() || ui.channel_entry_launched;
+    invalidate_channel_commands();
+    if(!channel_entry.start(id,app_settings.matching)) return false;
+    controller().stop(); matching_controller().stop(); channel_connection.reset();
+    ui.channel_entry_launched=false; ui.channel_entry_bypass=!ui.config.verify_entry;
+    ui.channel_membership_seen=false; ui.channel_ready_session=0; ui.channel_action_message.clear();
+    ui.channel_server={}; ui.channel_retry_after=0; ui.channel_join_started=now;
+    std::string error;
+    if(!room().listen(error)) { channel_entry.fail(error); end_channel_check(false); return false; }
+    game_connection=game_connection_bridge.snapshot();
+    ui.channel_entry_cleanup=previous || !game_session_closed(game_connection,now);
+    set_overlay_visible(true);
+    if(!ui.channel_entry_cleanup) return launch_channel_entry(now);
+    ui.channel_action_message="先退出上次连接，再重新检查所选大厅。";
+    return true;
+}
+EntryObservation channel_entry_observation(std::uint64_t now) {
+    // After Skip, hidden sampling is deliberately every two seconds. Use the
+    // latest bounded snapshot for membership only; it must not become a fresh
+    // network/quality sample or restart high-frequency background monitoring.
+    const bool idle_snapshot=!visible.load() && !channel_entry.busy() && now>=game_connection.sampled_ms &&
+        now-game_connection.sampled_ms<=2500;
+    const auto presence_time=idle_snapshot?game_connection.sampled_ms:now;
+    const bool fresh=game_connection.native_fresh(presence_time) && game_connection.sampled_ms>=ui.channel_join_started;
+    const bool native_lobby=fresh && game_connection.native_session && game_connection.identity.native_lobby==channel_entry.lobby();
+    const bool steam_lobby=room().lobby()==channel_entry.lobby();
+    if(steam_lobby) ui.channel_membership_seen=true;
+    const bool closed=game_session_closed(game_connection,presence_time);
+    const bool other_lobby=fresh && game_connection.native_session && game_connection.identity.native_lobby &&
+        game_connection.identity.native_lobby!=channel_entry.lobby();
+    EntryObservation observation;
+    observation.lobby_entered=!closed && !other_lobby && (native_lobby || steam_lobby);
+    if(now>=ui.channel_server_refresh) {
+        controller().lobby_server(channel_entry.lobby(),ui.channel_server.ip,ui.channel_server.port);
+        ui.channel_server_refresh=now+1000;
+    }
+    observation.game=channel_connection.observe(game_connection,ui.channel_server,observation.lobby_entered,now);
+    // Steam can remove membership before native waiting-room fields update.
+    // Conversely, a missing sample during loading is not proof of leaving.
+    const bool native_waiting=native_lobby && game_connection.native_state==2 && !game_connection.native_game_started &&
+        game_connection.fresh(presence_time) && (game_connection.disconnected() || game_connection.background);
+    const bool membership_lost=native_waiting && ui.channel_membership_seen && !steam_lobby;
+    observation.lobby_absent=closed || other_lobby || membership_lost;
+    observation.lobby_left=observation.lobby_absent && channel_entry.present();
+    return observation;
+}
+void refresh_channel_presence(std::uint64_t now) {
+    if(ui.channel_entry_cleanup || !ui.channel_entry_launched) return;
+    game_connection=game_connection_bridge.snapshot();
+    const bool busy=channel_entry.busy();
+    channel_entry.update(channel_entry_observation(now));
+    if(busy && !channel_entry.busy()) end_channel_check(false);
+}
+void leave_channel_entry() {
+    refresh_channel_presence(GetTickCount64());
+    if(!channel_entry.can_leave() || ui.channel_entry_cleanup) return;
+    invalidate_channel_commands(); channel_entry.leave();
+    ui.channel_entry_cleanup=true; ui.channel_entry_bypass=false;
+    ui.channel_retry_after=0; ui.channel_action_message.clear(); set_overlay_visible(true);
+}
+void skip_channel_entry() {
+    refresh_channel_presence(GetTickCount64());
+    if(!channel_entry.can_skip() || ui.channel_entry_cleanup) return;
+    channel_entry.skip(); end_channel_check(true);
+}
+void update_channel_entry(std::uint64_t now) {
+    if(channel_entry.phase()==EntryPhase::Idle || channel_entry.phase()==EntryPhase::Cancelled) return;
+    const auto old_phase=channel_entry.phase();
+    const bool closed=game_session_closed(game_connection,now);
+    if(ui.channel_entry_cleanup) {
+        if(old_phase==EntryPhase::Leaving) {
+            EntryObservation observation; observation.lobby_left=closed;
+            channel_entry.update(observation);
+        }
+        if(!channel_entry.busy()) { end_channel_check(false); return; }
+        if(closed) {
+            if(native_lobby_bridge.busy()) return;
+            invalidate_channel_commands(); room().forget();
+            launch_channel_entry(now); return;
+        }
+        if(native_lobby_bridge.busy() || now<ui.channel_retry_after || game_connection_bridge.disconnect_status()==DisconnectStatus::Pending) return;
+        ui.channel_retry_after=now+1000;
+        const bool no_transport=game_connection.fresh(now) && (game_connection.disconnected() || game_connection.background);
+        if(no_transport && game_connection.native_fresh(now) && game_connection.native_session) {
+            NativeLobbyRequest request; request.action=NativeLobbyAction::Leave;
+            request.session=game_connection.native_session; request.lobby=game_connection.identity.native_lobby;
+            request.entry_generation=ui.channel_generation;
+            native_lobby_bridge.request(request);
+        } else game_connection_bridge.request_disconnect_current();
+        return;
+    }
+    if(!ui.channel_entry_launched) return;
+    if(room().enter_generation()!=ui.channel_enter_generation) {
+        ui.channel_enter_generation=room().enter_generation();
+        if(channel_entry.active() && room().last_entered_lobby()==channel_entry.lobby() && room().last_entered_result()!=1) {
+            channel_entry.fail("Steam 拒绝加入此大厅（结果码 "+std::to_string(room().last_entered_result())+"）。");
+            end_channel_check(false); return;
+        }
+    }
+    const bool busy=channel_entry.busy();
+    const auto observation=channel_entry_observation(now);
+    channel_entry.update(observation);
+    if(busy && !channel_entry.busy()) { end_channel_check(false); return; }
+    if(!channel_entry.active()) return;
+    // Waiting lobbies need the same native readiness signal as member matching.
+    if(observation.game.lobby_waiting && !game_connection.native_host &&
+       ui.channel_ready_session!=game_connection.native_session && now>=ui.channel_retry_after && !native_lobby_bridge.busy()) {
+        NativeLobbyRequest request; request.action=NativeLobbyAction::Ready;
+        request.session=game_connection.native_session; request.lobby=channel_entry.lobby(); request.entry_generation=ui.channel_generation;
+        if(native_lobby_bridge.request(request)) { ui.channel_ready_session=game_connection.native_session; ui.channel_retry_after=now+1000; }
+    }
+    if(channel_entry.phase()!=old_phase) {
+        ui.channel_action_message.clear();
+        if(channel_entry.phase()==EntryPhase::Quality) release_task_mouse(now);
+    }
 }
 void start_manual_join(const std::string& text) {
     std::uint64_t id=0;
     ui.manual_join_error=true;
     if(!parse_lobby_id(text,id)) { ui.manual_join_message="大厅 ID 格式无效，请输入完整的数字 ID。"; return; }
-    if(match_session.active() || host_server_match.active() || room().lobby() || ui.host_creating) { ui.manual_join_message="请先停止匹配并离开当前大厅。"; return; }
+    if(match_session.active() || host_server_match.active() || channel_entry.busy() || room().lobby() || ui.host_creating) { ui.manual_join_message="请先结束当前检查或匹配，并离开大厅。"; return; }
     if(!room().query_lobby(id,ui.manual_join_message)) return;
     ui.manual_join_input=std::to_string(id); ui.manual_join_pending=true;
     ui.manual_join_error=false; ui.manual_join_message="正在向 Steam 查询大厅…";
@@ -1683,7 +1864,7 @@ void draw_manual_join() {
     }
 }
 bool join_server_direct(const GroupServer& server) {
-    if(host_server_match.active() || match_session.active()) return false;
+    if(host_server_match.active() || match_session.active() || channel_entry.busy()) return false;
     const auto address=server.address(); const auto url=std::wstring(L"steam://connect/")+std::wstring(address.begin(),address.end());
     if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32) {
         ui_message="无法打开 Steam 服务器链接。"; return false;
@@ -1691,7 +1872,7 @@ bool join_server_direct(const GroupServer& server) {
     controller().stop(); matching_controller().stop(); set_overlay_visible(false); return true;
 }
 void request_lobby_match(Controller& state,std::uint64_t id) {
-    if(!id || host_server_match.active() || ui.host_creating || ui.host_closing) return;
+    if(!id || host_server_match.active() || ui.host_creating || ui.host_closing || channel_entry.busy()) return;
     if(!match_session.active()) {
         if(room().lobby() && !lobby_is_host() && !native_lobby_bridge.busy()) {
             if(!match_session.start(app_settings.matching)) return;
@@ -1726,7 +1907,7 @@ void finish_matching(Controller& state) {
 
 void update_matching(Controller& state) {
     const auto now = GetTickCount64();
-    const bool foreground_work = visible.load() || match_session.active() || host_server_match.active() ||
+    const bool foreground_work = visible.load() || match_session.active() || host_server_match.active() || channel_entry.busy() ||
         ui.host_creating || ui.host_closing || native_lobby_bridge.busy();
     game_connection_bridge.poll(now, foreground_work ? 100 : 2000);
     game_connection = game_connection_bridge.snapshot();
@@ -1744,7 +1925,8 @@ void update_matching(Controller& state) {
             ui.match_message="大厅权限已变化，请按当前身份操作。";
             set_overlay_visible(true);
         }
-        if(host_server_match.active()) complete_host_task(false,"大厅权限已变化，本次任务已停止。");
+        // An active hosting task recovers its frozen lobby/settings below;
+        // transient ownership/session changes must not terminate the queue.
         ui.force_group_server=false;
     }
     update_hosted_lobby(now);
@@ -1755,17 +1937,10 @@ void update_matching(Controller& state) {
         native_lobby_bridge.request(request);
         ui.restore_server_next=now+2000;
     }
-    // A played entry requires a loaded map and a later sample with new packets.
-    const bool history_fresh=game_connection.available && now>=game_connection.sampled_ms && now-game_connection.sampled_ms<=2500;
-    if(history_fresh && game_connection.signon==6 && !game_connection.background && !game_connection.playback &&
-       game_connection.identity.server.valid() && !game_connection.map.empty()) {
-        if(!(ui.history_connection==game_connection.identity)) {
-            ui.history_connection=game_connection.identity; ui.history_bytes=game_connection.received_bytes; ui.history_recorded=false;
-        } else if(!ui.history_recorded && game_connection.received_bytes!=ui.history_bytes && game_connection.seconds_since_received<=1) {
-            server_groups().record_played(game_connection.identity.server.ip,game_connection.identity.server.port,game_connection.map);
-            ui.history_recorded=true;
-        }
-    } else if(history_fresh && game_connection.disconnected()) { ui.history_connection={}; ui.history_recorded=false; }
+    // Record the active game's transport immediately; candidates in a lobby or
+    // browser are not connections. Each visit schedules only one server refresh.
+    if(const auto endpoint=ui.history_tracker.observe(game_connection,now))
+        server_groups().record_played(endpoint->ip,endpoint->port,game_connection.signon>=2?game_connection.map:std::string{});
     if (ui.force_group_server && !room().lobby()) ui.force_group_server = false;
     if (ui.force_group_server && host_settings_ready()) {
         auto profile = current_host_profile();
@@ -2027,6 +2202,7 @@ void reset_host_chapter(HostProfile& profile) {
 }
 
 bool create_hosted_lobby(Controller& state, HostProfile profile) {
+    if(channel_entry.busy()) { ui.match_message="请先结束大厅频道的入厅检查。"; return false; }
     if (room().lobby() || ui.host_creating || ui.host_closing || native_lobby_bridge.busy()) {
         ui.match_message = "请先离开当前大厅。"; return false;
     }
@@ -2060,7 +2236,7 @@ void complete_host_task(bool success, const std::string& message) {
     else if(host_server_match.active()) host_server_match.stop();
     native_lobby_bridge.set_task_generation(host_server_match.generation());
     game_connection_bridge.cancel_disconnect(); host_connection.reset();
-    ui.host_match_cancel=ui.host_match_next=ui.host_match_disconnecting=ui.host_match_recreating=false;
+    ui.host_match_next=false;
     ui.host_action.reset(); ui.host_creating=false; ui.host_cancel=false; ui.force_group_server=false;
     ui.host_identity_error.clear(); ui.host_unknown_since=0; ui.host_waiting_sample=false;
     ui.host_match_message=message; ui.restore_server_pending=true; ui.restore_server_next=0;
@@ -2071,31 +2247,41 @@ void complete_host_task(bool success, const std::string& message) {
     ui.host_close_after_stop=false;
 }
 
-void request_host_action(HostTaskAction action,const std::string& reason) {
+void request_host_action(HostTaskAction action,const std::string& reason,bool retry_current) {
     if(!host_server_match.active()) return;
     const auto allowed=host_server_match.actions();
     if(reason.empty() && std::find(allowed.begin(),allowed.end(),action)==allowed.end()) return;
-    if(!reason.empty() && host_server_match.decision()==HostDecision::Ownership) return;
     if(action==HostTaskAction::Close || action==HostTaskAction::CancelPlugin || action==HostTaskAction::StopOnly) {
         ui.host_close_after_stop=action==HostTaskAction::Close;
         complete_host_task(false,action==HostTaskAction::CancelPlugin?"插件任务已停止，原生游戏流程保持当前状态。":"任务已停止，当前连接保持不变。");
         return;
     }
     if(action==HostTaskAction::ContinuePlaying) { complete_host_task(true,"已选择继续游玩，任务完成。"); return; }
-    if(ui.host_action) return;
+    if(ui.host_action) {
+        // A player may stop an automatic recovery already in progress. Reuse
+        // its serialized cleanup; do not queue a second disconnect or switch.
+        if(reason.empty() && (action==HostTaskAction::CancelSearch || action==HostTaskAction::DisconnectAndStop)) {
+            ui.host_action=action; ui.host_match_next=false; set_overlay_visible(true);
+        }
+        return;
+    }
     ui.host_action=action;
-    ui.host_match_cancel=true;
-    ui.host_match_next=action==HostTaskAction::Skip || action==HostTaskAction::Switch;
-    if(ui.host_match_next) host_server_match.blacklist_target(reason.empty()?(action==HostTaskAction::Skip?"手动跳过服务器":"手动换服"):reason);
+    ui.host_match_next=!retry_current && (action==HostTaskAction::Skip || action==HostTaskAction::Switch);
+    ui.host_recovery_reason=reason;
+    if(ui.host_match_next) {
+        ui.host_recovery_reason=reason.empty()?(action==HostTaskAction::Skip?"手动跳过服务器":"手动换服"):reason;
+        host_server_match.blacklist_target(ui.host_recovery_reason);
+    }
     ui.host_recovery_started=GetTickCount64(); ui.host_retry_after=0;
     // Cancel queued Start/Update calls immediately. A late native return cannot
     // advance this new cancellation generation or launch the following target.
     host_server_match.cancel_attempt(ui.host_recovery_started);
     native_lobby_bridge.set_task_generation(host_server_match.generation());
-    set_overlay_visible(true);
+    if(reason.empty()) set_overlay_visible(true);
 }
 
 void begin_host_server_match(const std::vector<const GroupServer*>& rows,std::uint64_t preferred=0) {
+    if(channel_entry.busy()) return;
     const auto plan=plan_host_start(current_host_profile(),rows,preferred);
     const bool double_ready=preferred && lobby_is_host() && !ui.host_creating && !ui.host_closing &&
         native_host_lobby_ready(game_connection,room().lobby(),GetTickCount64());
@@ -2131,287 +2317,227 @@ void begin_host_server_match(const std::vector<const GroupServer*>& rows,std::ui
     const auto& view=ui.server_views[plan.profile.server_source];
     ui.host_frozen_sort=view.sort; ui.host_frozen_descending=view.descending;
     ui.host_match_profile=plan.profile; ui.host_match_session=game_connection.native_session; ui.host_match_lobby=room().lobby();
-    ui.host_match_cancel=ui.host_match_next=ui.host_match_disconnecting=ui.host_match_recreating=false;
+    ui.host_match_next=false;
     ui.host_action.reset(); ui.host_retry_after=now; ui.host_recovery_started=now;
     ui.host_native_attempt_seen=false;
     ui.host_unknown_since=0; ui.host_identity_error.clear(); ui.host_evidence_after=0; ui.host_waiting_sample=false;
+    ui.host_recovery_reason.clear();
     ui.host_success_pending=false; ui.host_close_after_stop=false;
     ui.settings_open=false; ui.host_match_message=plan.native_start?"已交由原生大厅寻找服务器。":"已按当前列表排序建立服务器队列。";
     ui.compact_reset=true; ui.host_window_closed=false; ui.restore_server_pending=true; ui.match_message.clear();
     if(preferred) set_overlay_visible(false);
 }
 
+// Every automatic failure follows one path: end the current attempt, restore
+// a native host lobby, then advance (or retry local within its original deadline).
+// Recovery has no global timeout; only an exhausted finite queue ends the task.
+void recover_host_task(const std::string& reason,bool retry_current) {
+    if(!host_server_match.active() || ui.host_action || host_server_match.phase()==HostMatchPhase::Waiting) return;
+    const auto now=GetTickCount64();
+    retry_current=retry_current || (host_server_match.local() && !host_server_match.expired(now));
+    const auto failure=reason.empty()?std::string("原生大厅状态异常"):reason;
+    ui.host_match_message=failure+" 正在恢复大厅。";
+    request_host_action(HostTaskAction::Switch,failure,retry_current);
+}
+
 void finish_host_transition(std::uint64_t now) {
+    const bool resume=ui.host_action==HostTaskAction::Skip || ui.host_action==HostTaskAction::Switch;
     game_connection_bridge.cancel_disconnect(); host_connection.reset();
-    ui.host_match_disconnecting=false;
-    if(!ui.host_match_next) { complete_host_task(false,"已取消搜索，任务已结束。"); return; }
+    if(!resume) { complete_host_task(false,"已取消搜索，任务已结束。"); return; }
     host_server_match.cancelled(now,true);
-    if(!host_server_match.advance(now)) {
-        auto message=host_server_match.local()?std::string("本地开局失败，任务已结束。"):std::string("有限服务器队列已全部尝试，任务已结束。");
-        complete_host_task(false,message); return;
-    }
-    native_lobby_bridge.set_task_generation(host_server_match.generation());
-    host_server_match.recovering(now);
-    ui.host_action.reset(); ui.host_match_cancel=ui.host_match_next=false;
-    ui.host_match_recreating=false; ui.host_retry_after=now+1000; ui.host_recovery_started=now;
-    ui.host_match_message="正在恢复大厅并继续下一次搜索。";
+    // Keep the failed target and pending advance until a lobby is actually
+    // restored. Even the last failed server returns to the lobby before ending.
+    ui.host_action.reset();
+    ui.host_identity_error.clear();
+    ui.host_retry_after=now+1000; ui.host_recovery_started=now; ui.host_unknown_since=0;
+    ui.host_match_message="正在恢复大厅，随后继续本轮任务。";
     ui.host_native_attempt_seen=false;
+}
+
+void update_host_transition(std::uint64_t now) {
+    const bool transport=game_connection.fresh(now) && game_connection.sampled_ms>=ui.host_evidence_after;
+    const bool no_transport=transport && (game_connection.disconnected() || game_connection.background);
+    const auto current_lobby=game_connection.identity.native_lobby;
+    const bool ready=game_connection.sampled_ms>=ui.host_evidence_after && !game_connection.native_search_failed &&
+        native_host_lobby_ready(game_connection,current_lobby,now);
+    if(game_session_closed(game_connection,now) || (ready && no_transport)) { finish_host_transition(now); return; }
+    if(native_lobby_bridge.busy()) return;
+    const auto status=game_connection_bridge.disconnect_status();
+    // Loading can block the game thread. Keep one queued command, rather than
+    // dropping it or issuing another connection before it has executed.
+    if(status==DisconnectStatus::Pending || now<ui.host_retry_after) return;
+    if((status==DisconnectStatus::Executed || status==DisconnectStatus::AlreadyDisconnected) && !transport) {
+        // The game-thread command completed but telemetry is unavailable.
+        // Native Create still validates the real session/transport before use.
+        finish_host_transition(now); return;
+    }
+    ui.host_retry_after=now+1000;
+    if(no_transport && game_connection.native_fresh(now) && game_connection.native_session) {
+        NativeLobbyRequest request; request.session=game_connection.native_session; request.lobby=current_lobby;
+        request.task_generation=host_server_match.generation();
+        const bool cancellable=game_connection.native_host &&
+            (game_connection.native_state==2 || game_connection.native_state==3 || game_connection.native_state==5);
+        // First preserve the same lobby; a failed/unknown cancellation falls
+        // back to the game's full leave flow, without requiring a player click.
+        request.action=cancellable && now-ui.host_recovery_started<3000?NativeLobbyAction::Cancel:NativeLobbyAction::Leave;
+        if(native_lobby_bridge.request(request)) return;
+    }
+    // Starting this task authorizes automatic cleanup of failed/unknown current
+    // attempts too. Identity-only disconnect guards must not strand the queue.
+    game_connection_bridge.request_disconnect_current();
+}
+
+void resume_host_task(std::uint64_t now) {
+    ui.host_match_session=game_connection.native_session; ui.host_match_lobby=game_connection.identity.native_lobby;
+    ui.host_session=ui.host_match_session; ui.host_lobby=ui.host_match_lobby;
+    if(ui.host_match_next || (host_server_match.local() && host_server_match.timed_phase() && !host_server_match.remaining_ms(now))) {
+        if(!host_server_match.advance(now)) {
+            const auto message=host_server_match.local()?std::string("本地开局失败，任务已结束。"):
+                "已尝试 "+std::to_string(host_server_match.count())+" 台服务器，没有可用服务器，任务已结束。";
+            complete_host_task(false,message+(ui.host_recovery_reason.empty()?"":" 原因："+ui.host_recovery_reason)); return;
+        }
+    } else host_server_match.retry(now);
+    native_lobby_bridge.set_task_generation(host_server_match.generation());
+    game_connection_bridge.cancel_disconnect(); host_connection.reset();
+    ui.host_match_next=ui.host_creating=false;
+    ui.host_unknown_since=0; ui.host_waiting_sample=false; ui.host_identity_error.clear();
+    ui.host_evidence_after=game_connection.sampled_ms; ui.host_retry_after=now+1000;
+    ui.host_match_message="大厅已恢复，继续本轮任务。";
+}
+
+void update_host_recovery(std::uint64_t now) {
+    if(native_lobby_bridge.busy() || now<ui.host_retry_after) return;
+    const bool transport=game_connection.fresh(now) && game_connection.sampled_ms>=ui.host_evidence_after;
+    const bool native=game_connection.native_fresh(now) && game_connection.sampled_ms>=ui.host_evidence_after;
+    const bool no_transport=transport && (game_connection.disconnected() || game_connection.background);
+    const auto lobby=game_connection.identity.native_lobby;
+    const bool ready=native && !game_connection.native_search_failed && native_host_lobby_ready(game_connection,lobby,now);
+    if(ready && no_transport) {
+        std::string error;
+        if(room().lobby()==lobby && room().local_owner()) { resume_host_task(now); return; }
+        if(room().adopt(lobby,ui.host_match_profile,error)) { resume_host_task(now); return; }
+        ui.host_match_message=error+" 正在重新同步大厅。";
+        // Give Steam a short synchronization grace, then recreate instead of
+        // stopping indefinitely on inconsistent membership/permissions.
+        if(now-ui.host_recovery_started<3000) { ui.host_retry_after=now+1000; return; }
+    }
+    if(ui.host_creating && now-ui.host_started<30000) return;
+    if(ui.host_creating) {
+        ui.host_creating=false;
+        ui.host_match_message="大厅创建超时，正在重新恢复。";
+    }
+    const auto status=game_connection_bridge.disconnect_status();
+    if(status==DisconnectStatus::Pending) return;
+    ui.host_retry_after=now+1000;
+    if(native && game_connection.native_session) {
+        if(!no_transport && transport) {
+            game_connection_bridge.request_disconnect_current(); return;
+        }
+        NativeLobbyRequest request; request.action=NativeLobbyAction::Leave;
+        request.session=game_connection.native_session; request.lobby=lobby; request.task_generation=host_server_match.generation();
+        native_lobby_bridge.request(request); return;
+    }
+    if(!no_transport && (!transport || !game_connection.disconnected())) {
+        if(transport || (status!=DisconnectStatus::Executed && status!=DisconnectStatus::AlreadyDisconnected)) {
+            game_connection_bridge.request_disconnect_current(); return;
+        }
+    }
+    // No usable lobby: recreate from the frozen task profile. A failed Create
+    // is retried after one second; it never resets the target's phase deadline.
+    room().forget(); ui.host_session=0; ui.host_lobby=0; ui.host_closing=false;
+    create_hosted_lobby(matching_controller(),ui.host_match_profile);
 }
 
 void update_host_server_match(std::uint64_t now) {
     if(!host_server_match.active()) return;
-    if(lobby_context.context().role_changed || (lobby_context.context().fresh && lobby_context.context().lobby &&
-       !host_server_match.admitted() && lobby_context.context().role==LobbyRole::Member)) {
-        complete_host_task(false,"当前已是大厅成员，建房任务已停止。"); return;
-    }
-    if(lobby_context.context().fresh && lobby_context.context().lobby &&
-       !host_server_match.admitted() && lobby_context.context().role==LobbyRole::Unknown) {
-        if(host_server_match.phase()!=HostMatchPhase::NeedsDecision) {
-            pause_host_task();
-            ui.host_match_message="大厅权限尚未确认，自动操作已暂停。可仅取消搜索，保留当前连接。";
-            request_game_menu();
-        }
-        return;
-    }
-    if(host_server_match.phase()==HostMatchPhase::NeedsDecision && host_server_match.decision()==HostDecision::Ownership) return;
-    if(!game_connection.fresh(now) || !game_connection.native_fresh(now) || game_connection.sampled_ms<ui.host_evidence_after) {
-        if(!ui.host_unknown_since) ui.host_unknown_since=now;
-        if(now>=ui.host_unknown_since && now-ui.host_unknown_since>=2000) {
-            if(ui.host_action) {
-                pause_host_task(); ui.host_match_message="尚无新采样确认连接归属，已暂停取消操作。当前连接保持不变。";
-                request_game_menu();
-            } else {
-                // A synchronous native map load can stop window-thread samples.
-                // Hold effects, not the state machine's fixed deadlines. Fresh
-                // evidence must pass all identity checks before continuing.
-                ui.host_waiting_sample=true;
-                ui.host_match_message="等待游戏恢复状态采样，自动操作暂缓。";
-            }
-        }
-        return;
-    }
-    ui.host_unknown_since=0;
-    if(ui.host_waiting_sample) { ui.host_waiting_sample=false; ui.host_match_message="已取得新采样，继续确认本轮连接。"; }
-    if(host_server_match.local() && host_server_match.timed_phase() && !host_server_match.remaining_ms(now)) {
-        host_server_match.fail("本地开局截止时间已到。");
-        complete_host_task(false,"本地开局截止时间已到，插件任务已结束。原生连接保持当前状态。"); return;
-    }
+    if(ui.host_action) { update_host_transition(now); return; }
+    if(host_server_match.phase()==HostMatchPhase::Waiting) { update_host_recovery(now); return; }
+    const bool fresh=game_connection.fresh(now) && game_connection.native_fresh(now) && game_connection.sampled_ms>=ui.host_evidence_after;
+    if(fresh) host_server_match.observe_current_connection(server_response_observed(game_connection,now),game_connection.signon>=2);
     if(!ui.host_identity_error.empty()) {
-        const auto error=std::move(ui.host_identity_error); ui.host_identity_error.clear();
-        if(game_session_closed(game_connection,now)) {
-            room().forget(); ui.host_session=0; ui.host_lobby=0;
-            host_server_match.recovering(now); ui.host_match_recreating=true;
-            ui.host_retry_after=now+1000;
-            ui.host_match_message=error+" 会话已确认关闭，正在按本轮玩法重建。";
-        } else if(native_host_lobby_ready(game_connection,ui.host_match_lobby,now) && game_connection.native_session==ui.host_match_session) {
-            host_server_match.retry(now); ui.host_retry_after=now+1000;
-            ui.host_match_message=error+" 已重新确认原大厅，等待重试。";
-        } else {
-            pause_host_task(); ui.host_match_message=error+" 自动操作已暂停，当前连接保持不变。";
-            request_game_menu();
-        }
+        const auto reason=std::move(ui.host_identity_error); ui.host_identity_error.clear(); recover_host_task(reason); return;
+    }
+    // Lobby loss has priority over target/quality checks in every task phase.
+    if(fresh && (game_session_closed(game_connection,now) || !game_connection.native_session || !game_connection.identity.native_lobby)) {
+        recover_host_task("原生大厅已结束",host_server_match.phase()==HostMatchPhase::Preparing && !host_server_match.timed_phase()); return;
+    }
+    const bool same_lobby=fresh && game_connection.native_session==ui.host_match_session &&
+        game_connection.identity.native_lobby==ui.host_match_lobby;
+    const bool permission=same_lobby && (host_server_match.admitted() ||
+        (game_connection.native_host && lobby_context.context().role==LobbyRole::Host));
+    const bool native_progress=game_connection.native_state==2 || game_connection.native_state==3 ||
+        game_connection.native_state==5 || (!game_connection.background && game_connection.identity.channel && game_connection.signon>0);
+    const bool gameplay_known=host_server_match.phase()!=HostMatchPhase::Preparing || game_connection.native_gameplay.has_value();
+    if(!fresh || !permission || !native_progress || !gameplay_known) {
+        if(!ui.host_unknown_since) ui.host_unknown_since=now;
+        ui.host_waiting_sample=true;
+        const bool expired=host_server_match.expired(now) || host_server_match.observe(MatchObservation{},now)==MatchEvent::NeedsDisconnect;
+        // Normal map loading can temporarily block game-thread sampling. Its
+        // existing fixed deadline keeps counting; never turn that into a pause
+        // or an extra two-second loading timeout.
+        const bool timed_sample_gap=!fresh && host_server_match.timed_phase() && host_server_match.phase()!=HostMatchPhase::Assessing;
+        if(expired || (!timed_sample_gap && now-ui.host_unknown_since>=2000)) recover_host_task(!fresh?"游戏状态暂时无法读取":
+            !permission?"大厅会话或权限已变化":!gameplay_known?"大厅玩法暂时无法读取":"原生找服或连接状态异常");
         return;
     }
-    if(!ui.host_match_recreating && !ui.host_creating && !game_session_closed(game_connection,now) &&
-       (game_connection.native_session!=ui.host_match_session || game_connection.identity.native_lobby!=ui.host_match_lobby)) {
-        pause_host_task(); ui.host_match_message="当前原生会话与本轮大厅不一致，自动操作已暂停。当前连接保持不变。";
-        request_game_menu(); return;
-    }
+    ui.host_unknown_since=0; ui.host_waiting_sample=false;
     ServerEndpoint endpoint{static_cast<std::uint32_t>(host_server_match.target()>>16),static_cast<std::uint16_t>(host_server_match.target())};
     const auto phase=host_server_match.phase();
-    if(!ui.host_action && !ui.host_match_recreating && !ui.host_creating &&
-       phase!=HostMatchPhase::Preparing && phase!=HostMatchPhase::Starting && phase!=HostMatchPhase::NeedsDecision &&
-       game_connection.native_search_failed && !host_server_match.admitted() && (game_connection.disconnected() || game_connection.background)) {
-        ui.host_match_message=host_server_match.native_start()?"原生搜索失败，正在恢复大厅并重新找服。":"服务器搜索失败，正在恢复大厅并尝试下一台。";
-        request_host_action(HostTaskAction::Switch,ui.host_match_message);
-        return;
+    if(game_connection.native_search_failed && !host_server_match.admitted() && (game_connection.disconnected() || game_connection.background)) {
+        recover_host_task("原生搜索失败"); return;
     }
     const bool watching_target=phase==HostMatchPhase::NativeSearch || phase==HostMatchPhase::Connecting ||
-        phase==HostMatchPhase::Loading || phase==HostMatchPhase::Assessing || phase==HostMatchPhase::NeedsDecision;
-    if(host_server_match.native_start() && !host_server_match.local() && !ui.host_action && watching_target) {
+        phase==HostMatchPhase::Loading || phase==HostMatchPhase::Assessing;
+    if(host_server_match.native_start() && !host_server_match.local() && watching_target) {
         ServerEndpoint found;
-        if(game_connection.fresh(now) && !game_connection.background && game_connection.native_game_started &&
-           game_connection.identity.native_lobby==ui.host_match_lobby) found=game_connection.identity.server;
+        if(!game_connection.background && game_connection.native_game_started) found=game_connection.identity.server;
         if(!found.valid()) matching_controller().lobby_server(ui.host_match_lobby,found.ip,found.port);
-        const bool connecting=game_connection.fresh(now) && !game_connection.background && game_connection.identity.channel;
-        if(found.valid() && (!(found==ui.host_previous_native_endpoint) || game_connection.native_state==5 ||
-            game_connection.native_game_started || connecting)) {
+        const bool connecting=!game_connection.background && game_connection.identity.channel;
+        if(found.valid() && (!(found==ui.host_previous_native_endpoint) || game_connection.native_state==5 || game_connection.native_game_started || connecting)) {
             const auto key=(static_cast<std::uint64_t>(found.ip)<<16)|found.port;
             if(!host_server_match.bind_target(key,now)) {
-                if(host_server_match.blacklisted(key)) {
-                    ui.host_match_message="原生搜索返回本轮已失败服务器，正在重新搜索。";
-                    request_host_action(HostTaskAction::Switch,ui.host_match_message);
-                } else {
-                    pause_host_task();
-                    ui.host_match_message="原生目标地址发生变化，自动操作已暂停，请确认当前连接。";
-                    request_game_menu();
-                }
+                recover_host_task(host_server_match.blacklisted(key)?"原生搜索返回本轮已失败服务器":"原生目标地址发生变化"); return;
             }
             endpoint=found;
         }
     }
-    // A reservation can be ignored by the native game or replaced manually.
-    // Never accept, blacklist or disconnect a different endpoint as our target.
-    if(!host_server_match.local() && endpoint.valid() && game_connection.fresh(now) &&
-       !game_connection.background && game_connection.identity.channel && game_connection.identity.server.valid() &&
-       !(game_connection.identity.server==endpoint)) {
-        pause_host_task();
-        ui.host_match_message="实际连接地址与本轮目标不一致，自动操作已暂停。当前连接保持不变。";
-        request_game_menu(); return;
+    if(!host_server_match.local() && endpoint.valid() && !game_connection.background && game_connection.identity.channel &&
+       game_connection.identity.server.valid() && !(game_connection.identity.server==endpoint)) {
+        recover_host_task("实际连接与本轮目标不一致"); return;
     }
     const auto observation=host_connection.observe(game_connection,endpoint,true,now);
-    if(!ui.host_action && !ui.host_match_recreating && !ui.host_creating) {
-        const auto event=host_server_match.observe(observation,now);
-        if(host_server_match.phase()==HostMatchPhase::Assessing && phase!=HostMatchPhase::Assessing) release_task_mouse(now);
-        if(event==MatchEvent::Accepted) { complete_host_task(true,"已进入服务器，建房任务完成。"); return; }
-        if(event==MatchEvent::NeedsDecision) {
-            if(host_server_match.decision()==HostDecision::Ownership) {
-                pause_host_task(); ui.host_match_message="无法确认当前连接归属，自动操作已暂停。当前连接保持不变。";
-            } else ui.host_match_message="有效网络指标不足两项，请选择继续游玩或换服。";
-            request_game_menu();
-        }
-        if(event==MatchEvent::NeedsDisconnect) {
-            ui.host_match_message=observation.timing_out?"连接超时，准备恢复大厅。":observation.connection==ConnectionState::Disconnected?
-                "连接已断开，准备恢复大厅。":!observation.received_data?"持续未收到游戏数据，准备换服。":"网络质量未通过，准备换服。";
-            if(host_server_match.local()) {
-                if(host_server_match.timed_phase() && !host_server_match.remaining_ms(now)) {
-                    host_server_match.fail("本地开局截止时间已到。");
-                    complete_host_task(false,"本地开局截止时间已到，任务已结束。"); return;
-                }
-                host_server_match.recovering(now); ui.host_retry_after=now+1000;
-                ui.host_match_message="本地连接已结束，正在原截止时间内恢复并重试。";
-            } else {
-                request_host_action(HostTaskAction::Switch,ui.host_match_message);
-            }
-        }
-        if(host_server_match.expired(now)) {
-            if(host_server_match.local()) {
-                host_server_match.fail("本地开局等待超时。");
-                complete_host_task(false,"本地开局等待超时，插件任务已结束。原生加载保持当前状态。"); return;
-            }
-            ui.host_match_message=host_server_match.phase()==HostMatchPhase::Loading?"地图加载超时，准备恢复大厅。":"服务器连接超时，准备恢复大厅。";
-            request_host_action(HostTaskAction::Switch,ui.host_match_message);
-        }
+    const auto event=host_server_match.observe(observation,now);
+    if(host_server_match.phase()==HostMatchPhase::Assessing && phase!=HostMatchPhase::Assessing) release_task_mouse(now);
+    if(event==MatchEvent::Accepted) { complete_host_task(true,"已进入服务器，建房任务完成。"); return; }
+    if(event==MatchEvent::NeedsDisconnect) {
+        const auto reason=host_server_match.expired(now)?(phase==HostMatchPhase::Loading?"地图加载超时":"服务器连接超时"):
+            observation.timing_out?"连接超时":observation.connection==ConnectionState::Disconnected?"连接已断开":
+            host_server_match.quality().valid_metrics()<2 && phase==HostMatchPhase::Assessing && !host_server_match.remaining_ms(now)?
+            "有效网络指标不足":"连接或网络质量异常";
+        recover_host_task(reason); return;
     }
     if(native_lobby_bridge.busy()) return;
-    const bool idle=game_session_closed(game_connection,now);
-    const bool ready=!game_connection.native_search_failed && game_connection.sampled_ms>=ui.host_evidence_after && native_host_lobby_ready(game_connection,ui.host_match_lobby,now) &&
-        game_connection.native_session==ui.host_match_session;
-    if(ui.host_match_disconnecting) {
-        if(idle || (ready && (game_connection.disconnected() || game_connection.background))) { finish_host_transition(now); return; }
-        const auto status=game_connection_bridge.disconnect_status();
-        if(status==DisconnectStatus::Refused || status==DisconnectStatus::Failed || now-ui.host_match_disconnect_started>=5000) {
-            game_connection_bridge.cancel_disconnect(); ui.host_match_disconnecting=false; ui.host_action.reset();
-            pause_host_task(); ui.host_match_message="尚未确认当前连接结束，自动换服已暂停。"; request_game_menu();
-        }
-        return;
-    }
-    if(ui.host_action) {
-        if(idle || (ready && (game_connection.disconnected() || game_connection.background))) { finish_host_transition(now); return; }
-        if(now<ui.host_retry_after) return;
-        if(game_connection.fresh(now) && game_connection.identity.channel && !game_connection.background) {
-            const auto identity=host_connection.disconnect_identity();
-            if(identity && game_connection_bridge.request_disconnect(*identity)) {
-                ui.host_match_disconnecting=true; ui.host_match_disconnect_started=now;
-                host_server_match.cancel_attempt(now); request_game_menu(); return;
-            }
-        } else if(game_connection.native_fresh(now) && game_connection.native_session==ui.host_match_session &&
-                  game_connection.identity.native_lobby==ui.host_match_lobby && game_connection.native_host &&
-                  (game_connection.native_state==2 || game_connection.native_state==3 || game_connection.native_state==5) &&
-                  now-ui.host_recovery_started<5000) {
-            NativeLobbyRequest request; request.action=NativeLobbyAction::Cancel;
-            request.session=ui.host_match_session; request.lobby=ui.host_match_lobby; request.task_generation=host_server_match.generation();
-            request.server=endpoint;
-            if(native_lobby_bridge.request(request)) { ui.host_retry_after=now+1000; return; }
-        }
-        if(now-ui.host_recovery_started>=5000) {
-            pause_host_task(); ui.host_match_message="无法确认原生大厅或连接状态，请先处理当前连接。"; request_game_menu();
-        }
-        return;
-    }
-    if(host_server_match.phase()==HostMatchPhase::NeedsDecision) return;
-    if(host_server_match.local() && host_server_match.timed_phase() && !host_server_match.remaining_ms(now)) {
-        host_server_match.fail("本地开局截止时间已到。");
-        complete_host_task(false,"本地开局截止时间已到，插件任务已结束。原生连接保持当前状态。"); return;
-    }
-    const bool recovered_room_ready=lobby_is_host() && native_host_lobby_ready(game_connection,room().lobby(),now) &&
-        (ui.host_match_recreating || room().lobby()==ui.host_match_lobby);
-    if(host_server_match.recovery_expired(now) && !recovered_room_ready) {
-        host_server_match.fail("恢复原生大厅超过 30 秒。");
-        complete_host_task(false,"无法恢复原生大厅，任务已结束。"); return;
-    }
-    if(ui.host_creating) {
-        if(now-ui.host_started>=30000) {
-            host_server_match.fail("恢复原生大厅超过 30 秒。"); complete_host_task(false,"无法恢复原生大厅，任务已结束。");
-        }
-        return;
-    }
-    if(ui.host_match_recreating) {
-        if(lobby_is_host() && native_host_lobby_ready(game_connection,room().lobby(),now)) {
-            ui.host_match_session=game_connection.native_session; ui.host_match_lobby=room().lobby();
-            host_server_match.retry(now);
-            ui.host_match_recreating=false; ui.host_retry_after=now+1000;
-        } else if(idle && now>=ui.host_retry_after) {
-            ui.host_retry_after=now+1000;
-            if(!create_hosted_lobby(matching_controller(),ui.host_match_profile) && now-ui.host_recovery_started>=30000) {
-                host_server_match.fail("原生大厅重建失败。"); complete_host_task(false,"原生大厅重建失败，任务已结束。");
-            }
-        }
-        return;
-    }
-    if(idle) {
-        room().forget(); ui.host_session=0; ui.host_lobby=0;
-        host_server_match.recovering(now);
-        ui.host_match_recreating=true; ui.host_recovery_started=now; ui.host_retry_after=now+1000;
-        ui.host_match_message="原生大厅已结束，正在按本轮玩法重建。"; return;
-    }
-    if(host_server_match.phase()==HostMatchPhase::Waiting && recovered_room_ready) {
-        ui.host_match_session=game_connection.native_session;
-        host_server_match.retry(now);
-    }
-    if(host_server_match.local() && host_server_match.phase()==HostMatchPhase::Waiting &&
-       game_connection.native_fresh(now) && game_connection.fresh(now) && game_connection.disconnected() &&
-       game_connection.native_host && game_connection.native_session==ui.host_match_session &&
-       game_connection.identity.native_lobby==ui.host_match_lobby && now>=ui.host_retry_after) {
-        NativeLobbyRequest request; request.action=NativeLobbyAction::Leave;
-        request.session=ui.host_match_session; request.lobby=ui.host_match_lobby; request.task_generation=host_server_match.generation();
-        if(native_lobby_bridge.request(request)) ui.host_retry_after=now+1000;
-        return;
-    }
-    if(game_connection.fresh(now) && !game_connection.background && game_connection.identity.channel &&
-       !observation.target_confirmed && game_connection.identity.native_lobby!=ui.host_match_lobby) {
-        pause_host_task(); ui.host_match_message="检测到其他游戏连接，自动操作已暂停。"; request_game_menu(); return;
-    }
-    if(game_connection.native_fresh(now) && game_connection.identity.native_lobby==ui.host_match_lobby &&
-       (game_connection.native_state!=2 || game_connection.native_game_started)) ui.host_native_attempt_seen=true;
+    const bool ready=!game_connection.native_search_failed && native_host_lobby_ready(game_connection,ui.host_match_lobby,now);
+    if(game_connection.native_state!=2 || game_connection.native_game_started) ui.host_native_attempt_seen=true;
     if(ui.host_native_attempt_seen && ready && phase!=HostMatchPhase::Preparing && phase!=HostMatchPhase::Starting &&
-       (game_connection.disconnected() || game_connection.background) && !ui.host_action) {
-        if(host_server_match.local()) {
-            host_server_match.retry(now); ui.host_retry_after=now+1000; ui.host_native_attempt_seen=false;
-        } else request_host_action(HostTaskAction::Switch,"原生找服或预约已明确返回等待大厅，继续下一次尝试。");
-        return;
+       (game_connection.disconnected() || game_connection.background)) {
+        recover_host_task("原生找服或预约已返回等待大厅"); return;
     }
-    if(host_server_match.phase()==HostMatchPhase::NativeSearch && ready && !ui.host_native_attempt_seen &&
-       now>=ui.host_retry_after && now-ui.host_retry_after>=3000) {
-        pause_host_task(); ui.host_match_message="开局指令返回后仍未观察到原生搜索，自动操作已暂停。";
-        request_game_menu(); return;
+    if(phase==HostMatchPhase::NativeSearch && ready && !ui.host_native_attempt_seen && now>=ui.host_retry_after+3000) {
+        recover_host_task("开局后未启动原生搜索"); return;
     }
-    if(host_server_match.phase()==HostMatchPhase::Preparing && ready && now>=ui.host_retry_after) {
+    if(phase==HostMatchPhase::Preparing && ready && now>=ui.host_retry_after) {
         const auto& frozen=ui.host_match_profile;
         const auto& actual=game_connection.native_gameplay;
-        if(!actual) {
-            pause_host_task(); ui.host_match_message="无法确认当前大厅玩法，自动开局已暂停。"; request_game_menu(); return;
-        }
-        if(_stricmp(actual->mode.c_str(),frozen.mode.c_str()) || _stricmp(actual->difficulty.c_str(),frozen.difficulty.c_str()) ||
-           _stricmp(actual->host_campaign.c_str(),frozen.host_campaign.c_str()) ||
-           actual->chapter!=frozen.chapter || actual->server_type!=frozen.server_type) {
+        if(!actual || _stricmp(actual->mode.c_str(),frozen.mode.c_str()) || _stricmp(actual->difficulty.c_str(),frozen.difficulty.c_str()) ||
+           _stricmp(actual->host_campaign.c_str(),frozen.host_campaign.c_str()) || actual->chapter!=frozen.chapter || actual->server_type!=frozen.server_type) {
             NativeLobbyRequest update; update.action=NativeLobbyAction::Update; update.profile=frozen;
             update.session=ui.host_match_session; update.lobby=ui.host_match_lobby; update.task_generation=host_server_match.generation();
             if(native_lobby_bridge.request(update)) ui.host_retry_after=now+1000;
             return;
         }
         NativeLobbyRequest request; request.action=host_server_match.native_start()?NativeLobbyAction::Start:NativeLobbyAction::GroupStart;
-        request.profile=ui.host_match_profile; request.session=ui.host_match_session; request.lobby=ui.host_match_lobby;
+        request.profile=frozen; request.session=ui.host_match_session; request.lobby=ui.host_match_lobby;
         request.server=endpoint; request.task_generation=host_server_match.generation();
         matching_controller().lobby_server(ui.host_match_lobby,ui.host_previous_native_endpoint.ip,ui.host_previous_native_endpoint.port);
         host_connection.arm(game_connection,now,ui.host_match_lobby,host_server_match.local(),true);
@@ -2421,32 +2547,47 @@ void update_host_server_match(std::uint64_t now) {
         }
     }
 }
-
 void draw_host_match_status() {
     ImGui::SeparatorText("创建大厅任务");
     const auto& context=lobby_context.context();
+    const auto phase=host_server_match.phase();
     const char* stage=context.stage==LobbyStage::Abnormal?"异常状态":host_server_match.admitted()?"入服状态":"等待状态";
-    const auto& type=ui.host_match_profile.server_type;
-    const char* server=type=="official"?"Steam 官方":type=="local"?"本地服务器":type=="dedicated"?"最佳服务器":"Steam 组";
-    ui_text::TextWrapped("%s · %s · %s",stage,context.role==LobbyRole::Host?"房主":context.role==LobbyRole::Member?"成员":"确认权限中",server);
-    ui_text::TextUnformatted(host_phase_name(host_server_match.phase()));
-    if(!host_server_match.native_start()) ui_text::Text("服务器 %zu / %zu",host_server_match.index()+1,host_server_match.count());
     const auto target=host_server_match.target();
     const auto found=std::find_if(ui.host_frozen_servers.begin(),ui.host_frozen_servers.end(),[&](const GroupServer& item){return item.key()==target;});
-    if(found!=ui.host_frozen_servers.end()) ui_text::TextWrapped("目标：%s",server_display_name(*found).c_str());
-    if(target) ui_text::TextWrapped("%s",endpoint_text({static_cast<std::uint32_t>(target>>16),static_cast<std::uint16_t>(target)}).c_str());
-    ui_text::TextWrapped("%s",ui.host_match_message.c_str());
-    if(host_server_match.timed_phase() && host_server_match.phase()!=HostMatchPhase::NeedsDecision) {
+    const auto cached=server_groups().records().find(target);
+    const auto* server=found!=ui.host_frozen_servers.end()?&*found:cached!=server_groups().records().end()?&cached->second:nullptr;
+    const auto accent=ui_theme::color(context.stage==LobbyStage::Abnormal?"Error":phase==HostMatchPhase::Waiting?"Warning":"Info");
+    // Align just this task summary. The gameplay columns, network cards and
+    // full countdown below keep their existing layout.
+    if(ImGui::BeginTable("host_task_summary",2,ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("项目",ImGuiTableColumnFlags_WidthFixed,ImGui::CalcTextSize("进度").x+8*current_scale);
+        ImGui::TableSetupColumn("内容",ImGuiTableColumnFlags_WidthStretch);
+        const auto field=[](const char* label,const std::string& value,const ImVec4& color) {
+            ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0); ui_text::TextDisabled("%s",label);
+            ImGui::TableSetColumnIndex(1); ImGui::PushStyleColor(ImGuiCol_Text,color);
+            ui_text::TextWrapped("%s",value.c_str()); ImGui::PopStyleColor();
+        };
+        std::string progress=host_phase_name(phase);
+        if(!host_server_match.native_start()) progress+=" · "+std::to_string(host_server_match.index()+1)+" / "+std::to_string(host_server_match.count())+" 台";
+        field("进度",progress,accent);
+        field("状态",std::string(stage)+" · "+(context.role==LobbyRole::Host?"房主":context.role==LobbyRole::Member?"成员":"确认权限中"),ImGui::GetStyleColorVec4(ImGuiCol_Text));
+        if(server && !server->name.empty()) field("目标",server_display_name(*server),ImGui::GetStyleColorVec4(ImGuiCol_Text));
+        if(target) field("地址",endpoint_text({static_cast<std::uint32_t>(target>>16),static_cast<std::uint16_t>(target)}),ImGui::GetStyleColorVec4(ImGuiCol_Text));
+        ImGui::EndTable();
+    }
+    const bool repeated=ui.host_match_message=="等待服务器接受原生大厅预约。" ||
+        ui.host_match_message=="已取得新采样，继续确认本轮连接。" || ui.host_match_message=="已确认本轮服务器响应，继续检查连接。";
+    if(!repeated && !ui.host_match_message.empty() && (phase!=HostMatchPhase::Assessing ||
+       context.stage==LobbyStage::Abnormal || ui.host_waiting_sample)) {
+        ImGui::PushStyleColor(ImGuiCol_Text,phase==HostMatchPhase::Waiting || context.stage==LobbyStage::Abnormal?accent:ui_theme::color("Muted"));
+        ui_text::TextWrapped("%s",ui.host_match_message.c_str()); ImGui::PopStyleColor();
+    }
+    if(host_server_match.timed_phase() && host_server_match.phase()!=HostMatchPhase::Waiting && host_server_match.phase()!=HostMatchPhase::Cancelling) {
         const auto duration=host_server_match.duration_ms(),remaining=host_server_match.remaining_ms(GetTickCount64());
         char label[96]{}; std::snprintf(label,sizeof(label),"%s %llu 秒",host_server_match.phase()==HostMatchPhase::Assessing?"观察剩余":"等待剩余",
             static_cast<unsigned long long>((remaining+999)/1000));
         ImGui::ProgressBar(duration?static_cast<float>(remaining)/duration:0,ImVec2(-1,0),label);
-    } else if(host_server_match.phase()!=HostMatchPhase::NeedsDecision) draw_wait_progress("搜索与恢复中...");
-    if(host_server_match.phase()==HostMatchPhase::Assessing) {
-        const auto& metrics=host_server_match.quality().metrics();
-        const char* names[]={"平滑 Ping","平滑丢包","平滑阻塞"};
-        for(int i=0;i<3;++i) if(metrics[i].smoothed) ui_text::Text("%s：%.1f %s",names[i],*metrics[i].smoothed*(i?100:1),i?"%":"ms");
-    }
+    } else draw_wait_progress("搜索与恢复中...");
 }
 float host_actions_height(float width,bool open_button) {
     std::vector<const char*> labels;
@@ -2457,14 +2598,19 @@ float host_actions_height(float width,bool open_button) {
 void draw_host_match_actions(bool open_button=false) {
 #ifdef LOBBYSCREENING_UI_FIXTURE
     fixture_host_actions=0;
+    fixture_host_enabled_actions=0;
 #endif
     bool first=true;
     for(const auto action:host_server_match.actions()) {
+        const bool stopping=action==HostTaskAction::Close || action==HostTaskAction::CancelPlugin ||
+            action==HostTaskAction::StopOnly || action==HostTaskAction::CancelSearch || action==HostTaskAction::DisconnectAndStop;
+        const bool disabled=ui.host_action.has_value() && !stopping;
 #ifdef LOBBYSCREENING_UI_FIXTURE
         fixture_host_actions|=1u<<static_cast<unsigned>(action);
+        if(!disabled) fixture_host_enabled_actions|=1u<<static_cast<unsigned>(action);
 #endif
         const auto* name=host_action_name(action);
-        ImGui::BeginDisabled(ui.host_action.has_value());
+        ImGui::BeginDisabled(disabled);
         const bool clicked=task_button(name,first); ImGui::EndDisabled();
         if(clicked) { request_host_action(action); break; }
     }
@@ -2903,7 +3049,14 @@ void draw_server_tabs(bool hosting) {
     auto& seen=hosting?ui.host_tabs_seen:ui.server_tabs_seen;
     const char* labels[4];
     for(int i=0;i<4;++i) labels[i]=server_source_name(static_cast<ServerSource>(i));
-    if(ui_tabs::SelectionTabs(hosting?"host_sources":"server_sources",source,seen,labels,4) && hosting) {
+    int clicked=-1;
+    const bool changed=ui_tabs::SelectionTabs(hosting?"host_sources":"server_sources",source,seen,labels,4,&clicked);
+    if((changed || clicked==static_cast<int>(ServerSource::History)) && source==static_cast<int>(ServerSource::History)) {
+        auto& view=ui.server_views[source];
+        view.sort=ServerSortColumn::Played; view.descending=true;
+        view.page.reset(); view.host_page.reset();
+    }
+    if(changed && hosting) {
         ui.force_group_server=true; ui.host_loaded_name="临时配置"; save_hosting_last();
     }
 }
@@ -2936,8 +3089,10 @@ void draw_group_table(bool hosting) {
     ImGui::PushID(static_cast<int>(source));
     ImGui::BeginChild(hosting?"host_paged_servers":"paged_servers",ImVec2(0,0),false,ImGuiWindowFlags_NoScrollbar);
     std::uint64_t activated=0;
+    const bool history_order=(hosting && host_server_match.active()?ui.host_frozen_sort:view.sort)==ServerSortColumn::Played;
     if(ImGui::BeginTable(hosting?"host_group_servers":"group_servers",8,
-        ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable,ImVec2(0,ui_list::TableHeight(range)))) {
+        ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable |
+        (history_order?ImGuiTableFlags_SortTristate:0),ImVec2(0,ui_list::TableHeight(range)))) {
         ui_list::ResetScroll(page);
         const char* headers[]={"标记","服务器名","IP/端口","地图","模式/难度","人数/容量","延迟","刷新时间"};
         const ServerSortColumn columns[]={ServerSortColumn::Favorite,ServerSortColumn::Name,ServerSortColumn::Address,ServerSortColumn::Map,ServerSortColumn::Mode,ServerSortColumn::Players,ServerSortColumn::Ping,ServerSortColumn::Refreshed};
@@ -2949,6 +3104,7 @@ void draw_group_table(bool hosting) {
                 ((frozen?ui.host_frozen_descending:view.descending)?ImGuiTableColumnFlags_PreferSortDescending:0);
             ImGui::TableSetupColumn(headers[i],flags,i==0?44*current_scale:i==1?2.2f:1.0f);
         }
+        prepare_external_order_headers(history_order);
         ImGui::TableSetupScrollFreeze(0,1); ImGui::TableHeadersRow();
         if(auto* specs=ImGui::TableGetSortSpecs(); specs && specs->SpecsCount && specs->SpecsDirty && !(hosting && host_server_match.active())) {
             view.sort=columns[specs->Specs[0].ColumnIndex]; view.descending=specs->Specs[0].SortDirection==ImGuiSortDirection_Descending;
@@ -3217,9 +3373,38 @@ void draw_server_group_page(float scale) {
         if(ImGui::Button("确定清除") || ImGui::IsKeyPressed(ImGuiKey_Enter)) { if(service.clear(browser_source())) { auto& view=ui.server_views[static_cast<unsigned>(browser_source())]; view.selected=0; view.page.reset(); } ImGui::CloseCurrentPopup(); }
         ImGui::SameLine(); if(ImGui::Button("取消") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup(); ImGui::EndPopup();
     }
-    ImGui::SameLine(); ui_text::Text("显示 %zu / %zu",group_rows().size(),service.records().size());
+    if(browser_source()==ServerSource::Favorites) {
+        ImGui::SameLine();
+        const float undo_width=service.clear_pending()?175*scale+ImGui::GetStyle().ItemSpacing.x:0;
+        const float input_width=(std::min)(250*scale,ImGui::GetContentRegionAvail().x-undo_width-ImGui::CalcTextSize("添加").x-ImGui::GetStyle().FramePadding.x*2-ImGui::GetStyle().ItemSpacing.x);
+        ImGui::SetNextItemWidth((std::max)(120*scale,input_width));
+        const bool enter=ui_text::InputTextWithHint("##favorite_address","IP:端口",&ui.favorite_address,ImGuiInputTextFlags_EnterReturnsTrue);
+        if(ImGui::IsItemEdited()) ui.favorite_add_error.clear();
+        ImGui::SameLine();
+        if(ImGui::Button("添加") || enter) {
+            if(const auto key=service.add_favorite(ui.favorite_address)) {
+                auto& view=ui.server_views[static_cast<unsigned>(ServerSource::Favorites)];
+                view.selected=*key; view.page.reset();
+                ui.favorite_address.clear(); ui.favorite_add_error.clear();
+            } else ui.favorite_add_error=service.status();
+        }
+    } else if(browser_source()==ServerSource::History) {
+        ImGui::SameLine(); ImGui::SetNextItemWidth(145*scale);
+        auto& view=ui.server_views[static_cast<unsigned>(ServerSource::History)];
+        const char* preview=view.sort==ServerSortColumn::Played?(view.descending?"最近游玩":"最早游玩"):"表头排序";
+        if(ImGui::BeginCombo("##history_order",preview)) {
+            for(int i=0;i<2;++i) if(ImGui::Selectable(i==0?"最近游玩":"最早游玩",view.sort==ServerSortColumn::Played && view.descending==(i==0))) {
+                view.sort=ServerSortColumn::Played; view.descending=i==0; view.page.reset(); view.host_page.reset();
+            }
+            ImGui::EndCombo();
+        }
+    }
     draw_favorite_undo(service,scale);
-    ui_text::TextWrapped("%s",service.status().c_str());
+    ui_text::Text("显示 %zu / %zu",group_rows().size(),service.records().size());
+    ImGui::SameLine();
+    if(browser_source()==ServerSource::Favorites && !ui.favorite_add_error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text,ui_theme::color("Error")); ui_text::TextWrapped("%s",ui.favorite_add_error.c_str()); ImGui::PopStyleColor();
+    } else ui_text::TextWrapped("%s",service.status().c_str());
     if(service.refreshing()) { char label[64]{}; std::snprintf(label,sizeof(label),"%zu / %zu",service.refresh_done(),service.refresh_total()); ImGui::ProgressBar(service.refresh_total()?static_cast<float>(service.refresh_done())/service.refresh_total():0,ImVec2(-1,0),label); }
     draw_server_tabs(false);
     auto& view=ui.server_views[static_cast<unsigned>(browser_source())];
@@ -3264,7 +3449,7 @@ void draw_matching_lobbies(Controller& state) {
             ui_list::ResetScroll(page);
             const char* headers[] = {"大厅 ID", "地图", "状态", "模式/难度", "人数/上限", "服务器"};
             for (const auto* header : headers) ImGui::TableSetupColumn(header);
-            prepare_steam_order_headers(ui.matching_steam_order);
+            prepare_external_order_headers(ui.matching_steam_order);
             ImGui::TableSetupScrollFreeze(0,1); ImGui::TableHeadersRow();
             if (auto* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsCount && specs->SpecsDirty) {
                 ui.match_sort = static_cast<LobbySortColumn>(specs->Specs[0].ColumnIndex);
@@ -3512,6 +3697,8 @@ void draw_channel_local(float scale) {
     combo_string("难度##display", ui.config.display.difficulty, difficulties, 5, "任意\0简单\0中等\0困难\0专家\0", 105 * scale);
     ImGui::SetNextItemWidth(220 * scale); ui_text::InputTextWithHint("##keyword", "战役 / 作者 / 大厅 ID", &ui.config.keyword); ImGui::SameLine();
     ImGui::Checkbox("隐藏声明人数超过容量", &ui.config.hide_invalid_counts);
+    same_line_if_fits("有效入厅"); ImGui::Checkbox("有效入厅",&ui.config.verify_entry);
+    if(ImGui::IsItemHovered()) ImGui::SetTooltip("加入后持续显示入厅、地图加载和网络质量；可手动离开或跳过检查。");
     sync_profile_changes();
 }
 
@@ -3543,7 +3730,7 @@ void draw_channel_list(Controller& state) {
         ImGui::TableSetupColumn("模式/难度");
         ImGui::TableSetupColumn("人数/上限");
         ImGui::TableSetupColumn("服务器");
-        prepare_steam_order_headers(ui.channel_steam_order);
+        prepare_external_order_headers(ui.channel_steam_order);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
         if (auto* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsDirty && specs->SpecsCount > 0) {
@@ -3576,10 +3763,10 @@ void draw_channel_list(Controller& state) {
         ImGui::EndTable();
     }
     ui_list::Footer(page,range);
-    if(activated) join_lobby_direct(activated);
+    if(activated) join_channel_lobby(activated);
 }
 
-void draw_channel_details(Controller& state, bool& open, float scale) {
+void draw_channel_details(Controller& state, float scale) {
     const auto found = state.catalog().records().find(selected_id);
     const bool selected = found != state.catalog().records().end();
     const float button_width=100*scale;
@@ -3588,7 +3775,7 @@ void draw_channel_details(Controller& state, bool& open, float scale) {
     ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("大厅详细信息"); ImGui::PopStyleVar();
     ImGui::SameLine(); ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x+ImGui::GetWindowContentRegionMax().x-button_width,start.y));
     ImGui::BeginDisabled(!selected || match_session.active());
-    if(animated_button("加入游戏",button_width)) { if(join_lobby_direct(selected_id)) open=false; }
+    if(animated_button("加入游戏",button_width)) join_channel_lobby(selected_id);
     ImGui::EndDisabled();
     ImGui::BeginChild("lobby_details_scroll", ImVec2(0, 0), false);
     if (selected) draw_lobby(found->second);
@@ -3600,15 +3787,61 @@ std::string hotkey_name(const Hotkey& hotkey);
 
 void draw_channel_status(Controller& state) {
     ImGui::SeparatorText("提示");
-    ui_text::TextWrapped("%s", state.status().c_str());
-    if (!ui.search_name.empty()) {
-        ui_text::TextWrapped("列表对应配置：%s", ui.search_name.c_str());
-        if (!same_search_options(ui.config.search, state.options())) ui_text::TextWrapped("搜索条件已修改，重新搜索后生效。");
+    const auto phase=channel_entry.phase();
+    const bool controls=phase!=EntryPhase::Idle;
+    if(controls) {
+        ImGui::BeginDisabled(!channel_entry.can_leave() || ui.channel_entry_cleanup);
+        if(ImGui::Button("离开大厅")) leave_channel_entry();
+        ImGui::EndDisabled();
+        same_line_if_fits("不检查直接进");
+        ImGui::BeginDisabled(!channel_entry.can_skip() || ui.channel_entry_cleanup);
+        if(ImGui::Button("不检查直接进")) skip_channel_entry();
+        ImGui::EndDisabled();
+        ImGui::Separator();
     }
-    if (state.truncated()) ui_text::TextWrapped("本轮查询达到安全上限，结果可能不完整。");
-    if (!ui_message.empty() && ui_message != state.status()) ui_text::TextWrapped("%s", ui_message.c_str());
-    ui_text::TextWrapped("%s 打开/关闭。仅勾选的条件参与下一次搜索。", hotkey_name(app_settings.hotkey).c_str());
-    ui_text::TextWrapped("字符串 = 和 != 比较完整值；接近值只改变排序。");
+    // The two actions stay above this scroll region, including small windows.
+    ImGui::BeginChild("channel_status_content",ImVec2(0,0),false);
+    if(phase!=EntryPhase::Idle) {
+        const auto accent=ui_theme::color(phase==EntryPhase::Failed?"Error":"Info");
+        const char* title=phase==EntryPhase::Lobby?"1 / 3 · 确认入厅":phase==EntryPhase::Map?"2 / 3 · 等待地图":
+            phase==EntryPhase::Quality?"3 / 3 · 网络质量":phase==EntryPhase::Failed?"检查未通过":
+            phase==EntryPhase::Leaving?"离开大厅":phase==EntryPhase::Skipped?"已跳过检查":"检查已结束";
+        ui_text::TextColored(accent,"%s",title);
+        ui_text::TextDisabled("大厅 ID：%llu",static_cast<unsigned long long>(channel_entry.lobby()));
+        ui_text::TextWrapped("%s",channel_entry.message().c_str());
+        if(!ui.channel_action_message.empty()) ui_text::TextWrapped("%s",ui.channel_action_message.c_str());
+        if(phase==EntryPhase::Quality && ImGui::BeginTable("entry_quality",3,ImGuiTableFlags_SizingStretchSame)) {
+            const bool live=game_connection.fresh(GetTickCount64()) && !game_connection.background &&
+                game_connection.identity.native_lobby==channel_entry.lobby();
+            const std::optional<double> values[]={live?game_connection.ping_ms:std::nullopt,live?game_connection.loss:std::nullopt,live?game_connection.choke:std::nullopt};
+            const char* labels[]={"Ping","丢包","阻塞"};
+            for(int i=0;i<3;++i) {
+                ImGui::TableNextColumn(); ui_text::TextDisabled("%s",labels[i]);
+                const double value=values[i].value_or(-1)*(i?100:1);
+                const double limit=i==0?app_settings.matching.max_ping_ms:i==1?app_settings.matching.max_loss_percent:app_settings.matching.max_choke_percent;
+                if(value<0 || !std::isfinite(value)) ui_text::TextDisabled("---");
+                else ui_text::TextColored(ui_theme::color(value>limit?"Warning":"Success"),i?"%.1f%%":"%.0f ms",value);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing(); ImGui::Separator();
+    }
+    if(ImGui::BeginTable("channel_hint_facts",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_NoSavedSettings)) {
+        ImGui::TableSetupColumn("项目",ImGuiTableColumnFlags_WidthFixed,ImGui::CalcTextSize("搜索").x+6*current_scale);
+        ImGui::TableSetupColumn("内容",ImGuiTableColumnFlags_WidthStretch);
+        const auto fact=[](const char* label,const std::string& value,const ImVec4& color) {
+            ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0); ui_text::TextDisabled("%s",label);
+            ImGui::TableSetColumnIndex(1); ImGui::PushStyleColor(ImGuiCol_Text,color); ui_text::TextWrapped("%s",value.c_str()); ImGui::PopStyleColor();
+        };
+        fact("搜索",state.status(),ui_theme::color(state.running()?"Info":"Muted"));
+        if(!ui.search_name.empty()) fact("配置",ui.search_name,ImGui::GetStyleColorVec4(ImGuiCol_Text));
+        if(!ui_message.empty() && ui_message!=state.status()) fact("消息",ui_message,ImGui::GetStyleColorVec4(ImGuiCol_Text));
+        fact("按键",hotkey_name(app_settings.hotkey)+" 开关窗口",ui_theme::color("Muted"));
+        ImGui::EndTable();
+    }
+    if(!ui.search_name.empty() && !same_search_options(ui.config.search,state.options()))
+        ui_text::TextColored(ui_theme::color("Warning"),"搜索条件已改，下次搜索生效。");
+    if(state.truncated()) ui_text::TextColored(ui_theme::color("Warning"),"本轮查询已达上限，结果可能不完整。");
     if (app_settings.show_debug) {
         ImGui::SeparatorText("调试日志与导出");
         bool enabled = state.debug_logging();
@@ -3628,9 +3861,10 @@ void draw_channel_status(Controller& state) {
         }
         if (!state.log_path().empty()) ui_text::TextWrapped("%s", utf8_from_wide(state.log_path()).c_str());
     }
+    ImGui::EndChild();
 }
 
-void draw_channel(Controller& state, bool& open, float scale) {
+void draw_channel(Controller& state, float scale) {
     if (selected_id) {
         const auto selected = state.catalog().records().find(selected_id);
         if (selected == state.catalog().records().end() ||
@@ -3653,7 +3887,7 @@ void draw_channel(Controller& state, bool& open, float scale) {
         ImGui::EndChild();
         room_ratio_splitter("##channel_list_split",app_settings.channel_list_ratio,list_span,false);
         ImGui::BeginChild("details", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        draw_channel_details(state, open, scale);
+        draw_channel_details(state, scale);
         ImGui::EndChild();
         ImGui::EndChild();
         ImGui::TableSetColumnIndex(1);
@@ -3668,7 +3902,7 @@ void draw_channel(Controller& state, bool& open, float scale) {
         draw_config_panel();
         ImGui::EndChild();
         pane_splitter("##channel_split_1",heights,app_settings.channel_panes,1);
-        ImGui::BeginChild("status_panel", ImVec2(0, heights[2]), true);
+        ImGui::BeginChild("status_panel", ImVec2(0, heights[2]), true,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
         draw_channel_status(state);
         ImGui::EndChild();
         ImGui::EndChild();
@@ -3870,6 +4104,7 @@ void draw_maximize_button() {
     if (hovered) ImGui::SetTooltip(ui.maximized ? "还原窗口" : "最大化窗口");
     ImGui::PopClipRect();
     ImGui::SetCursorScreenPos(old_cursor);
+    ui_help::TitleButton(ImVec2(button_position.x-button_size-style.ItemInnerSpacing.x,button_position.y),button_size,current_scale,ui.help);
     if (pressed) { ui.maximized = !ui.maximized; ui.apply_geometry = true; }
 }
 
@@ -3919,7 +4154,7 @@ void draw_window() {
             draw_matching_page(matching_controller(), scale);
         } else {
         ImGui::BeginDisabled(host_server_match.active());
-        draw_channel(state, open, scale);
+        draw_channel(state, scale);
         ImGui::EndDisabled();
         }
         ImGui::EndChild();
@@ -3979,11 +4214,13 @@ HRESULT STDMETHODCALLTYPE hook_present(IDirect3DDevice9* device, const RECT* sou
             window_hook_changed_logged = true;
         }
         static std::uint64_t next_work = 0;
-        const bool active = match_session.active() || host_server_match.active() || ui.host_creating || ui.host_closing || native_lobby_bridge.busy();
-        const bool querying = controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || server_groups().busy() || server_groups().clear_pending();
+        const bool active = match_session.active() || host_server_match.active() || channel_entry.busy() || ui.host_creating || ui.host_closing || native_lobby_bridge.busy();
+        const bool querying=controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || server_groups().busy() || server_groups().clear_pending();
+        const std::uint64_t work_interval=active?50:visible.load() || querying?100:2000;
+        if(next_work>now+work_interval) next_work=now;
         if (visible.load() || now >= next_work) {
             controller().tick(); matching_controller().tick();
-            server_groups().tick(); update_matching(matching_controller()); update_host_server_match(now);
+            server_groups().tick(); update_matching(matching_controller()); update_host_server_match(now); update_channel_entry(now);
             if(ui.task_menu_retries) {
                 if(!visible.load() && !compact_visible.load()) ui.task_menu_retries=0;
                 else if(now>=ui.task_menu_after && game_connection.fresh(now) && game_connection.signon==6 &&
@@ -3997,7 +4234,8 @@ HRESULT STDMETHODCALLTYPE hook_present(IDirect3DDevice9* device, const RECT* sou
             }
             if (!match_session.active() && !host_server_match.active() && !ui.match_start_pending) compact_visible.store(false);
             if(auto storage_error=take_storage_error()) { ui_message=*storage_error; ui.match_message=*storage_error; ui.settings_message=*storage_error; }
-            next_work = now + (active ? 50 : visible.load() || querying ? 100 : 2000);
+            const bool still_querying=controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || server_groups().busy() || server_groups().clear_pending();
+            next_work = now + (active ? 50 : visible.load() || still_querying ? 100 : 2000);
         }
         if (visible.load() || compact_visible.load()) {
             const int result = activation_result.exchange(0);
@@ -4114,6 +4352,13 @@ extern "C" __declspec(dllexport) void __cdecl HostingFixtureControl(int operatio
         update_host_gameplay(profile);
     }
     else if(operation==17) load_matching_profile(matching_controller(),false,default_profile_selection);
+    else if(operation==18) recover_host_task("fixture unknown state");
+    else if(operation==19) app_settings.matching.connect_seconds=60;
+    else if(operation==20) app_settings.matching.connect_seconds=20;
+    else if(operation==21) { app_settings.matching.connect_seconds=2; app_settings.matching.loading_seconds=1; app_settings.host_quality_seconds=1; }
+    else if(operation==30) controller().start(false);
+    else if(operation==31) server_groups().search(ServerSource::Internet);
+    else if(operation==32) { controller().stop(); server_groups().stop_search(); }
     else if(operation>=100) request_host_action(static_cast<HostTaskAction>(operation-100));
 }
 extern "C" __declspec(dllexport) unsigned __cdecl HostingFixtureInspect() {
@@ -4122,7 +4367,6 @@ extern "C" __declspec(dllexport) unsigned __cdecl HostingFixtureInspect() {
     if(auto* context=ImGui::GetCurrentContext()) for(const auto* panel:context->Windows)
         if(panel->Active && !panel->Hidden && std::strstr(panel->Name,"matching_room")) value|=64;
     if(!room().messages().empty()) value|=128;
-    if(host_server_match.phase()==HostMatchPhase::NeedsDecision) value|=256;
     if(fixture_footer_clipped) value|=512;
     if(host_server_match.admitted()) value|=1024;
     if(host_server_match.entered_game()) value|=2048;
@@ -4133,7 +4377,37 @@ extern "C" __declspec(dllexport) unsigned __cdecl HostingFixtureInspect() {
 extern "C" __declspec(dllexport) std::uint64_t __cdecl HostingFixtureQueue(int field) {
     return field==0?host_server_match.target():field==1?host_server_match.count():field==2?ui.host_frozen_rows.size():
         field==3?host_server_match.remaining_ms(GetTickCount64()):field==4?static_cast<std::uint64_t>(host_server_match.phase()):
-        field==5?static_cast<std::uint64_t>(std::llround(app_settings.room_width_ratio*1000000)):fixture_host_actions;
+        field==5?static_cast<std::uint64_t>(std::llround(app_settings.room_width_ratio*1000000)):field==7?fixture_host_enabled_actions:fixture_host_actions;
+}
+extern "C" __declspec(dllexport) void __cdecl ChannelFixtureControl(int operation,std::uint64_t lobby) {
+    initialize_config(); ui.matching_page=ui.server_group_page=false;
+    if(operation==1) { ui.config.verify_entry=true; join_channel_lobby(lobby); }
+    else if(operation==2) leave_channel_entry();
+    else if(operation==3) skip_channel_entry();
+    else if(operation==4) { app_settings.matching.connect_seconds=1; app_settings.matching.loading_seconds=1; app_settings.matching.quality_seconds=1; }
+    else if(operation==5) { ui.config.verify_entry=false; join_channel_lobby(lobby); }
+    else if(operation==6) { app_settings.matching.connect_seconds=20; app_settings.matching.loading_seconds=30; app_settings.matching.quality_seconds=10; }
+    else if(operation==7) { app_settings.channel_panes={1,1,1}; }
+}
+extern "C" __declspec(dllexport) std::uint64_t __cdecl ChannelFixtureInspect(int field) {
+    if(field==0) return static_cast<unsigned>(channel_entry.phase());
+    if(field==1) return channel_entry.lobby();
+    if(field==2) return channel_entry.busy();
+    if(field==3) return visible.load();
+    if(field==4) return ui.channel_entry_cleanup;
+    if(field==5) return ui.help.open;
+    if(field==6) return ui.help.selected+1;
+    if(field==7) return (channel_entry.can_leave()?1u:0u)|(channel_entry.can_skip()?2u:0u);
+    return 0;
+}
+extern "C" __declspec(dllexport) std::uint64_t __cdecl ServerBrowserFixtureInspect(int field) {
+    const auto& view=ui.server_views[static_cast<unsigned>(browser_source())];
+    if(field==0) return static_cast<std::uint64_t>(browser_source());
+    if(field==1) return static_cast<std::uint64_t>(view.sort);
+    if(field==2) return view.descending;
+    if(field==3) { const auto& rows=group_rows(); return rows.empty()?0:rows.front()->key(); }
+    if(field==4) return view.page.index;
+    return view.selected;
 }
 #endif
 

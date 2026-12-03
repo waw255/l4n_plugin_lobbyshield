@@ -31,9 +31,8 @@ private:
     QualityVerdict verdict_ = QualityVerdict::Pending;
 };
 
-enum class HostMatchPhase { Idle, Preparing, Starting, NativeSearch, Connecting, Loading, Assessing, Cancelling, Waiting, NeedsDecision, Complete, Exhausted, Failed };
+enum class HostMatchPhase { Idle, Preparing, Starting, NativeSearch, Connecting, Loading, Assessing, Cancelling, Waiting, Complete, Exhausted, Failed };
 enum class HostTaskAction { CancelPlugin, CancelSearch, Skip, Close, Switch, DisconnectAndStop, StopOnly, ContinuePlaying };
-enum class HostDecision { None, Ownership, Quality };
 const char* host_action_name(HostTaskAction action);
 const char* host_phase_name(HostMatchPhase phase);
 
@@ -49,7 +48,6 @@ public:
     void started(std::uint64_t now);
     void retry(std::uint64_t now);
     void recovering(std::uint64_t now);
-    bool recovery_expired(std::uint64_t now) const;
     bool bind_target(std::uint64_t key, std::uint64_t now);
     MatchEvent observe(const MatchObservation& observation, std::uint64_t now);
     void observe(bool target, bool loading, bool playing, bool received, std::uint64_t now);
@@ -75,8 +73,8 @@ public:
     void cancel_attempt(std::uint64_t now);
     void cancelled(std::uint64_t now, bool continue_queue);
     bool advance(std::uint64_t now);
-    void needs_decision(HostDecision reason = HostDecision::Ownership);
-    HostDecision decision() const { return decision_; }
+    // Admission changes the buttons, independently of task success or quality.
+    void observe_current_connection(bool responding, bool loading);
     std::vector<HostTaskAction> actions() const;
     const std::vector<std::string>& failures() const { return failures_; }
     const HostingQuality& quality() const { return quality_; }
@@ -89,11 +87,10 @@ private:
     std::size_t index_ = 0;
     HostMatchPhase phase_ = HostMatchPhase::Idle;
     std::uint64_t phase_started_ = 0, generation_ = 0, dynamic_target_ = 0;
-    std::optional<std::uint64_t> connection_started_, loading_started_, no_data_since_;
+    std::optional<std::uint64_t> connection_started_, loading_started_, no_data_since_, unknown_since_;
     int connect_seconds_ = 20, loading_seconds_ = 30;
     bool native_start_ = false, local_ = false, admitted_ = false, entered_game_ = false;
     std::string server_type_;
-    HostDecision decision_ = HostDecision::None;
     std::optional<MatchSettings> quality_settings_;
     HostingQuality quality_;
 };

@@ -27,12 +27,36 @@ int main() {
     f.keywords={"missing"}; f.use_keywords=false; assert(matches_server(a,f)); f.use_keywords=true; assert(!matches_server(a,f)); f.keywords.clear();
     f.ip_list={"192.0.0.0/8"}; f.use_ips=false; assert(matches_server(a,f)); f.use_ips=true; assert(!matches_server(a,f)); f.ip_list.clear();
     f.difficulty = "hard"; assert(!matches_server(a, f)); f.difficulty.clear();
+    assert(matches_server(a,f,"127.0.0.1:27015") && !matches_server(a,f,"not in this server"));
+    f.keywords={"missing"}; f.use_keywords=false;
+    assert(matches_server(a,f,"中文") && !matches_server(a,f,"not in this server")); f.keywords.clear(); f.use_keywords=true;
     f.map_filter = CampaignFilter::Addon; assert(!matches_server(a, f)); f.map_filter = CampaignFilter::Installed; assert(matches_server(a, f));
     f.map_filter = CampaignFilter::Any; f.map = "HOTEL"; assert(matches_server(a, f)); f.name = "3"; assert(!matches_server(a, f)); f.name.clear();
     GroupServer b = a; b.ip = 0x7f000002; b.ping = -1; b.players = 4;
     std::vector<const GroupServer*> rows{&b,&a}; sort_servers(rows, ServerSortColumn::Ping, false); assert(rows[0] == &a);
     sort_servers(rows, ServerSortColumn::Ping, true); assert(rows[0] == &a);
     sort_servers(rows, ServerSortColumn::Players, true); assert(rows[0] == &b);
+    b.display_name="Alpha"; rows={&a,&b}; sort_servers(rows,ServerSortColumn::Name,false); assert(rows[0]==&b);
+    sort_servers(rows,ServerSortColumn::Name,true); assert(rows[0]==&a);
+    b.mode="versus"; sort_servers(rows,ServerSortColumn::Mode,false); assert(rows[0]==&a);
+    sort_servers(rows,ServerSortColumn::Mode,true); assert(rows[0]==&b); b.mode=a.mode;
+    GroupServer equivalent=a; equivalent.ip+=4; equivalent.refreshed="2026-11-28T08:00:00+08:00";
+    b.refreshed="2026-11-27T23:59:59Z";
+    rows={&equivalent,&a,&b}; sort_servers(rows,ServerSortColumn::Refreshed,false);
+    assert(rows==std::vector<const GroupServer*>({&b,&a,&equivalent}));
+    sort_servers(rows,ServerSortColumn::Refreshed,true);
+    assert(rows==std::vector<const GroupServer*>({&a,&equivalent,&b}));
+    equivalent.refreshed.clear(); b.refreshed="not a timestamp";
+    rows={&equivalent,&a,&b}; sort_servers(rows,ServerSortColumn::Refreshed,false);
+    assert(rows==std::vector<const GroupServer*>({&equivalent,&a,&b}));
+    a.played_at="2026-11-30T08:00:00+08:00"; b.played_at="2026-11-29T23:59:00Z";
+    b.refreshed="2026-12-01T00:00:00Z"; // Refresh order must not become history order.
+    GroupServer unknown=a; unknown.ip+=2; unknown.played_at.clear(); unknown.last_played=0;
+    GroupServer epoch=a; epoch.ip+=3; epoch.played_at.clear(); epoch.last_played=1795996770; // 2026-11-29 23:59:30 UTC.
+    rows={&unknown,&b,&epoch,&a}; sort_servers(rows,ServerSortColumn::Played,true);
+    assert(rows==std::vector<const GroupServer*>({&a,&epoch,&b,&unknown}));
+    sort_servers(rows,ServerSortColumn::Played,false);
+    assert(rows==std::vector<const GroupServer*>({&b,&epoch,&a,&unknown}));
     a.rules["测试\n规则"] = "包含\"引号\\和\n换行";
     a.player_list.push_back({"玩家\n中文", 123, 45.5f}); a.rules_known = a.players_known = true;
     const auto directory = std::filesystem::temp_directory_path() / (L"LobbyScreeningGroup-" + std::to_wstring(GetCurrentProcessId()));

@@ -262,6 +262,11 @@ int main() {
     assert(!tracker.observe(candidate,{0x05060708,27015},true,20100).target_confirmed);
     assert(!tracker.disconnect_identity());
     assert(tracker.observe(candidate,candidate.identity.server,true,20100).target_confirmed);
+    auto synchronized=candidate; synchronized.sampled_ms=20150; synchronized.identity.native_lobby=0;
+    assert(tracker.observe(synchronized,synchronized.identity.server,true,20150).target_confirmed);
+    synchronized.sampled_ms=20175; synchronized.identity.native_lobby=500;
+    assert(tracker.observe(synchronized,synchronized.identity.server,true,20175).target_confirmed);
+    assert(tracker.disconnect_identity() && *tracker.disconnect_identity()==synchronized.identity);
     auto other=candidate; other.sampled_ms=20200; other.identity.server.ip^=1;
     assert(!tracker.observe(other,candidate.identity.server,true,20200).target_confirmed);
     assert(!may_disconnect(other,*tracker.disconnect_identity(),20200));
@@ -285,6 +290,37 @@ int main() {
     pending.loopback=true; pending.signon=1; pending.received_bytes=256;
     assert(!server_response_observed(pending,20400));
     pending.signon=2; assert(server_response_observed(pending,20400));
+    // History starts at the actual transport address, before map loading or
+    // packets. It runs equally for manual connections and plugin-driven joins.
+    ServerHistoryTracker history;
+    auto visit=playing(30000); visit.signon=1; visit.map.clear(); visit.received_bytes=0;
+    auto entry=history.observe(visit,32000); // The hidden plugin retains its 2s poll.
+    assert(entry && *entry==visit.identity.server);
+    assert(!history.observe(visit,32001));
+    visit.sampled_ms=32100; visit.signon=2; visit.identity.native_lobby=123;
+    assert(!history.observe(visit,32100)); // A lobby metadata change is not another visit.
+    auto missing_visit=visit; missing_visit.available=false;
+    assert(!history.observe(missing_visit,32150));
+    assert(!history.observe(visit,40000)); // Stale samples do not forget a live connection.
+    visit.sampled_ms=40100; visit.signon=6; visit.map="c1m1_hotel"; visit.received_bytes=100;
+    assert(!history.observe(visit,40100));
+    auto history_idle=visit; history_idle.signon=0; history_idle.identity={}; history_idle.sampled_ms=40200;
+    assert(!history.observe(history_idle,40200));
+    visit.sampled_ms=40300; assert(history.observe(visit,40300)); // Revisit the same server.
+    visit.sampled_ms=40400; visit.identity.created+=1;
+    assert(history.observe(visit,40400)); // A new transport also counts without an idle sample.
+    ServerHistoryTracker excluded;
+    for(int kind=0;kind<5;++kind) {
+        auto invalid=visit;
+        if(kind==0) invalid.identity.channel=0;
+        if(kind==1) invalid.identity.server={};
+        if(kind==2) invalid.background=true;
+        if(kind==3) invalid.playback=true;
+        if(kind==4) invalid.loopback=true;
+        assert(!excluded.observe(invalid,40400));
+    }
+    assert(!excluded.observe(visit,40399) && !excluded.observe(visit,42901));
+    assert(excluded.observe(visit,40400));
     // The game's no-server prompt survives a search that finished between two
     // samples. Match its type, title, lobby usage ID and fallback callbacks;
     // never treat another confirmation (or a stale lobby prompt) as our failure.

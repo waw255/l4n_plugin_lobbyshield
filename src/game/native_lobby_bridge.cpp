@@ -9,6 +9,7 @@ bool NativeLobbyBridge::request(const NativeLobbyRequest& request) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!window_ || !message_ || pending_ || executing_ || result_) return false;
     if (request.task_generation && request.task_generation!=task_generation_) return false;
+    if (request.entry_generation && request.entry_generation!=entry_generation_) return false;
     pending_ = request;
     if (!PostMessageW(window_, message_, 0, 0)) { pending_.reset(); return false; }
     return true;
@@ -26,6 +27,7 @@ bool NativeLobbyBridge::handle(UINT message) {
     // The engine may wait for a render frame. No plugin mutex may cross this call.
     auto result = executor_(request);
     result.task_generation = request.task_generation;
+    result.entry_generation = request.entry_generation;
     result.requested_session = request.session;
     result.lobby = request.lobby;
     result.server = request.server;
@@ -51,5 +53,10 @@ void NativeLobbyBridge::set_task_generation(std::uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);
     task_generation_=generation;
     if(pending_ && pending_->task_generation && pending_->task_generation!=generation) pending_.reset();
+}
+void NativeLobbyBridge::set_entry_generation(std::uint64_t generation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry_generation_=generation;
+    if(pending_ && pending_->entry_generation && pending_->entry_generation!=generation) pending_.reset();
 }
 }

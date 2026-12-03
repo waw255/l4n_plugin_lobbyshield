@@ -52,7 +52,7 @@ struct GroupFilters {
 };
 std::string serialize_group_servers(const std::map<std::uint64_t,GroupServer>& servers);
 bool parse_group_servers(const std::string& content, std::map<std::uint64_t,GroupServer>& servers, std::string& error);
-enum class ServerSortColumn { Name, Address, Map, Mode, Players, Ping, Refreshed, Favorite };
+enum class ServerSortColumn { Name, Address, Map, Mode, Players, Ping, Refreshed, Favorite, Played };
 void infer_server_gameplay(GroupServer& server);
 void classify_server_map(GroupServer& server, const InstalledMaps& installed);
 bool matches_server(const GroupServer& server, const GroupFilters& filters, const std::string& extra_search = {});

@@ -49,7 +49,7 @@ public:
     virtual void PlayersRefreshComplete() = 0;
 };
 
-// 四种服务器来源共用缓存；搜索和分批刷新均由用户操作启动。
+// 四种服务器来源共用缓存；批量搜索/刷新由用户启动，新收藏和入服历史只刷新一次。
 // tick 消费回调并推进限量请求，checkpoint 将快照交给后台存储队列。
 class ServerGroupService {
 public:
@@ -68,6 +68,7 @@ public:
     bool clear_pending() const;
     std::uint64_t clear_remaining_ms() const;
     void save_filters(ServerSource source = ServerSource::Group);
+    std::optional<std::uint64_t> add_favorite(const std::string& address);
     bool set_favorite(std::uint64_t key, bool enabled);
     void record_played(std::uint32_t ip, std::uint16_t port, const std::string& map);
     ServerSource search_source() const;

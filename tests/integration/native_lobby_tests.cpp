@@ -118,6 +118,13 @@ int main() {
     const auto failed=bridge.take_result();
     assert(failed && !failed->success && !failed->session && failed->requested_session==tagged.session);
     assert(failed->failure==NativeFailure::Unavailable && failed->lobby==tagged.lobby && failed->task_generation==102);
+    early_failure=false;
+    bridge.set_entry_generation(10); NativeLobbyRequest entry; entry.action=NativeLobbyAction::Leave; entry.entry_generation=10;
+    entry.session=123; entry.lobby=456; const auto before_entry=executions;
+    assert(bridge.request(entry)); bridge.set_entry_generation(11); pump();
+    assert(executions==before_entry && !bridge.busy() && !bridge.request(entry));
+    entry.entry_generation=11; assert(bridge.request(entry)); pump(); bridge.set_entry_generation(12);
+    const auto late_entry=bridge.take_result(); assert(late_entry && late_entry->entry_generation==11 && late_entry->entry_generation!=12);
     // The controller can identify an already-executed late command without ever
     // using it to start a new task; non-task commands still use generation zero.
     DestroyWindow(window);

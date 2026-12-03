@@ -9,13 +9,14 @@ int disconnects = 0;
 int samples = 0;
 DWORD sample_thread = 0, disconnect_thread = 0;
 bool command_success = true;
+bool allow_unreadable = false;
 extern GameConnectionBridge bridge;
 GameConnectionSnapshot sample() { ++samples; sample_thread = GetCurrentThreadId(); sampled.sampled_ms = GetTickCount64(); return sampled; }
 bool disconnect() {
     ++disconnects;
     disconnect_thread = GetCurrentThreadId();
     // Model Source waiting for a render-hook snapshot while its console command is in progress.
-    assert(bridge.snapshot().available);
+    assert(bridge.snapshot().available || allow_unreadable);
     bridge.poll(GetTickCount64() + 1000);
     return command_success;
 }
@@ -71,6 +72,20 @@ int main() {
     assert(bridge.request_disconnect(expected));
     pump();
     assert(disconnects == 2 && bridge.disconnect_status() == DisconnectStatus::Refused);
+    // A player's explicit disconnect uses the current game connection even
+    // when the task has no matching identity or the sampler is unavailable.
+    command_success=true;
+    assert(bridge.request_disconnect_current()); bridge.cancel_disconnect(); pump();
+    assert(disconnects==2 && bridge.disconnect_status()==DisconnectStatus::None);
+    assert(bridge.request_disconnect_current());
+    sampled.available=true; sampled.signon=6; sampled.identity=expected; sampled.identity.created=99;
+    pump(); assert(disconnects==3 && bridge.disconnect_status()==DisconnectStatus::Executed);
+    assert(bridge.request_disconnect_current()); sampled.available=false;
+    allow_unreadable=true; pump(); allow_unreadable=false;
+    assert(disconnects==4 && bridge.disconnect_status()==DisconnectStatus::Executed);
+    sampled.available=sampled.native_available=true; sampled.native_session=0; sampled.signon=0; sampled.identity={};
+    assert(bridge.request_disconnect_current()); pump();
+    assert(disconnects==4 && bridge.disconnect_status()==DisconnectStatus::AlreadyDisconnected);
     const auto idle_start = GetTickCount64() + 60000;
     bridge.poll(idle_start, 2000); pump(); const auto idle_samples = samples;
     bridge.poll(idle_start + 1999, 2000); pump(); assert(samples == idle_samples);

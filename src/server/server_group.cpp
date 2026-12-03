@@ -95,16 +95,19 @@ void classify_server_map(GroupServer& server, const InstalledMaps& installed) {
     server.installed = installed.complete() && !server.map.empty() ? InstallState::NotInstalled : InstallState::Unknown;
 }
 bool matches_server(const GroupServer& server, const GroupFilters& filters, const std::string& extra_search) {
-    const auto name=server_display_name(server);
+    const bool keywords=filters.use_keywords && !filters.keywords.empty();
+    const bool search_text=keywords || !extra_search.empty();
+    const auto name=!filters.name.empty() || search_text?server_display_name(server):std::string{};
     if (!contains(name, filters.name) || !contains(server.map, filters.map) ||
         (!filters.mode.empty() && lower(server.mode) != lower(filters.mode)) ||
         (!filters.difficulty.empty() && lower(server.difficulty) != lower(filters.difficulty))) return false;
-    const auto all = name + " " + server.address() + " " + server.map + " " + server.description + " " + server.tags;
-    if (!contains(all, extra_search)) return false;
-    const auto& keywords = filters.keywords;
-    if (filters.use_keywords && !keywords.empty()) {
-        const bool found = std::any_of(keywords.begin(), keywords.end(), [&](const std::string& key) { return contains(all, key); });
-        if (filters.keyword_whitelist != found) return false;
+    if(search_text) {
+        const auto all = name + " " + server.address() + " " + server.map + " " + server.description + " " + server.tags;
+        if (!contains(all, extra_search)) return false;
+        if (keywords) {
+            const bool found = std::any_of(filters.keywords.begin(), filters.keywords.end(), [&](const std::string& key) { return contains(all, key); });
+            if (filters.keyword_whitelist != found) return false;
+        }
     }
     const auto& ips = filters.ip_list;
     if (filters.use_ips && !ips.empty()) {
@@ -121,24 +124,51 @@ void sort_servers(std::vector<const GroupServer*>& servers, ServerSortColumn col
     const auto text = [](const std::string& a, const std::string& b) {
         return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) { return x < y; });
     };
+    if(column==ServerSortColumn::Name || column==ServerSortColumn::Mode) {
+        struct TextServer { const GroupServer* server; std::string value; };
+        std::vector<TextServer> ordered; ordered.reserve(servers.size());
+        for(const auto* server:servers) ordered.push_back({server,column==ServerSortColumn::Name?server_display_name(*server):server->mode+server->difficulty});
+        std::stable_sort(ordered.begin(),ordered.end(),[&](const TextServer& first,const TextServer& second) {
+            if(first.value==second.value) return first.server->key()<second.server->key();
+            return descending?text(second.value,first.value):text(first.value,second.value);
+        });
+        for(std::size_t index=0;index<ordered.size();++index) servers[index]=ordered[index].server;
+        return;
+    }
+    if(column==ServerSortColumn::Refreshed || column==ServerSortColumn::Played) {
+        struct TimedServer { const GroupServer* server; std::optional<std::int64_t> timestamp; };
+        std::vector<TimedServer> ordered; ordered.reserve(servers.size());
+        for(const auto* server:servers) {
+            auto timestamp=parse_timestamp(column==ServerSortColumn::Refreshed?server->refreshed:server->played_at);
+            if(!timestamp && column==ServerSortColumn::Played && server->last_played) timestamp=server->last_played;
+            ordered.push_back({server,timestamp});
+        }
+        std::stable_sort(ordered.begin(),ordered.end(),[&](const TimedServer& first,const TimedServer& second) {
+            if(column==ServerSortColumn::Played && first.timestamp.has_value()!=second.timestamp.has_value()) return first.timestamp.has_value();
+            int order=0;
+            if(first.timestamp && second.timestamp) order=*first.timestamp==*second.timestamp?0:*first.timestamp<*second.timestamp?-1:1;
+            else if(column==ServerSortColumn::Refreshed) {
+                const auto& first_text=first.server->refreshed; const auto& second_text=second.server->refreshed;
+                order=first_text==second_text?0:text(first_text,second_text)?-1:1;
+            }
+            return order?(descending?order>0:order<0):first.server->key()<second.server->key();
+        });
+        for(std::size_t index=0;index<ordered.size();++index) servers[index]=ordered[index].server;
+        return;
+    }
     std::stable_sort(servers.begin(), servers.end(), [&](const GroupServer* a, const GroupServer* b) {
         int order = 0;
         const auto words = [&](const std::string& x, const std::string& y) { return x == y ? 0 : text(x, y) ? -1 : 1; };
         const auto numeric = [](auto x, auto y) { return x == y ? 0 : x < y ? -1 : 1; };
         switch (column) {
-        case ServerSortColumn::Name: order = words(server_display_name(*a), server_display_name(*b)); break;
         case ServerSortColumn::Favorite: order = numeric(a->favorite,b->favorite); break;
         case ServerSortColumn::Address: order = numeric(a->key(), b->key()); break;
         case ServerSortColumn::Map: order = words(a->map, b->map); break;
-        case ServerSortColumn::Mode: order = words(a->mode + a->difficulty, b->mode + b->difficulty); break;
         case ServerSortColumn::Players: order = numeric(a->players, b->players); if (!order) order = numeric(a->capacity, b->capacity); break;
         case ServerSortColumn::Ping:
             if ((a->ping < 0) != (b->ping < 0)) return a->ping >= 0;
             order = numeric(a->ping, b->ping); break;
-        case ServerSortColumn::Refreshed: {
-            const auto x = parse_timestamp(a->refreshed), y = parse_timestamp(b->refreshed);
-            order = x && y ? numeric(*x,*y) : words(a->refreshed,b->refreshed); break;
-        }
+        case ServerSortColumn::Name:case ServerSortColumn::Mode:case ServerSortColumn::Refreshed:case ServerSortColumn::Played:break;
         }
         if (order) return descending ? order > 0 : order < 0;
         return a->key() < b->key();

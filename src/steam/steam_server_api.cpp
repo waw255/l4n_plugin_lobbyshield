@@ -134,15 +134,16 @@ struct ServerGroupService::State {
         std::vector<ServerPlayer> player_values;
         bool done() const { return ping_done && rules_done && players_done; }
     };
+    struct RefreshRequest { std::uint64_t key; bool details=false; };
     Api api;
     Clock clock;
     std::filesystem::path directory;
-    bool initialized = false, searching = false, list_done = false, refreshing = false, refresh_details = false, dirty = false;
+    bool initialized = false, searching = false, list_done = false, refreshing = false, dirty = false;
     std::uint64_t list_generation = 0, refresh_generation = 0, next_token = 0, revision = 0, list_started = 0, next_list = 0, next_refresh = 0, next_save = 0;
     void* list_request = nullptr;
     std::unique_ptr<List> list_sink;
     std::deque<std::string> group_batches;
-    std::deque<std::uint64_t> refresh_queue;
+    std::deque<RefreshRequest> refresh_queue;
     std::map<std::uint64_t, std::unique_ptr<Job>> jobs;
     std::size_t refresh_done = 0, refresh_total = 0;
     std::map<std::uint64_t, GroupServer> records;
@@ -170,12 +171,41 @@ struct ServerGroupService::State {
         std::size_t missing=0; for(const auto& item:cleared_favorites) missing+=!records.count(item.first);
         return records.size()+missing;
     }
+    GroupServer* ensure_record(std::uint32_t ip,std::uint16_t port) {
+        const auto key=(static_cast<std::uint64_t>(ip)<<16)|port;
+        auto found=records.find(key);
+        if(found!=records.end()) return &found->second;
+        if(!cleared_favorites.count(key) && reserved_size()>=5000) {
+            std::set<std::uint64_t> queried;
+            for(const auto& request:refresh_queue) queried.insert(request.key);
+            for(const auto& job:jobs) queried.insert(job.first);
+            const auto expired=std::find_if(records.begin(),records.end(),[&](const auto& item) {
+                return !item.second.favorite && item.second.played_at.empty() && !cleared_favorites.count(item.first) && !queried.count(item.first);
+            });
+            if(expired==records.end()) return nullptr;
+            records.erase(expired);
+        }
+        GroupServer entry; entry.ip=ip; entry.port=entry.query_port=port; entry.sources=0;
+        return &records.emplace(key,std::move(entry)).first->second;
+    }
+    void queue_refresh(std::uint64_t key) {
+        // One-off requests join the existing bounded worker. They do not cancel
+        // a user's batch or start a permanent refresh loop during gameplay.
+        if(jobs.count(key)) return;
+        const auto queued=std::find_if(refresh_queue.begin(),refresh_queue.end(),[&](const auto& request) { return request.key==key; });
+        if(queued!=refresh_queue.end()) {
+            const auto request=*queued; refresh_queue.erase(queued); refresh_queue.push_front(request); return;
+        }
+        if(!refreshing) { refresh_done=refresh_total=0; next_refresh=0; }
+        refresh_queue.push_front({key,false}); ++refresh_total; refreshing=true;
+    }
     void merge(GroupServer server) {
         if (!server.ip || !server.port || (!records.count(server.key()) && !cleared_favorites.count(server.key()) && reserved_size() >= 5000)) return;
         const auto found = records.find(server.key());
         if (found != records.end()) {
             server.sources |= found->second.sources;
             server.favorite=found->second.favorite; server.played_at=found->second.played_at;
+            if(!server.played_at.empty()) server.last_played=found->second.last_played;
             if (!server.responded) {
                 auto& previous = found->second; previous.sources=server.sources;
                 previous.ping = -1; previous.responded = false; previous.refreshed = server.refreshed;
@@ -295,8 +325,8 @@ bool ServerGroupService::refresh(const std::vector<std::uint64_t>& ordered, bool
     initialize(); auto& s = *state_; stop_refresh();
     if (!s.api.load(s.status)) return false;
     std::set<std::uint64_t> unique;
-    for (const auto id : ordered) if (s.records.count(id) && unique.insert(id).second) s.refresh_queue.push_back(id);
-    s.refresh_done = 0; s.refresh_total = s.refresh_queue.size(); s.refresh_details = details;
+    for (const auto id : ordered) if (s.records.count(id) && unique.insert(id).second) s.refresh_queue.push_back({id,details});
+    s.refresh_done = 0; s.refresh_total = s.refresh_queue.size();
     s.refreshing = !s.refresh_queue.empty(); s.next_refresh = 0;
     s.status = s.refreshing ? "正在分批刷新服务器，每批最多 4 台。" : "没有可刷新的服务器。"; return s.refreshing;
 }
@@ -349,6 +379,24 @@ std::uint64_t ServerGroupService::clear_remaining_ms() const {
 }
 void ServerGroupService::save_filters(ServerSource source) {
     std::lock_guard<std::recursive_mutex> guard(state_->state_mutex); initialize(); auto& s = *state_; if (s.directory.empty()) return; std::string error; if (!save_group_filters(s.filter_path(source), s.filters[static_cast<unsigned>(source)], error,SaveMode::Deferred)) s.status = error; }
+std::optional<std::uint64_t> ServerGroupService::add_favorite(const std::string& address) {
+    std::lock_guard<std::recursive_mutex> guard(state_->state_mutex);
+    initialize(); auto& s=*state_;
+    const auto first=address.find_first_not_of(" \t\r\n"),last=address.find_last_not_of(" \t\r\n");
+    std::uint32_t ip=0; std::uint16_t port=0;
+    if(first==std::string::npos || !parse_ipv4_endpoint(address.substr(first,last-first+1),ip,port)) {
+        s.status="地址格式无效，请输入 IP:端口。"; return {};
+    }
+    auto* server=s.ensure_record(ip,port);
+    if(!server) { s.status="服务器记录已满，无法添加新的收藏。"; return {}; }
+    const auto key=server->key();
+    const bool already=server->favorite;
+    if(!set_favorite(key,true)) return {};
+    std::string error;
+    if(s.api.load(error)) { s.queue_refresh(key); s.status=already?"已在收藏夹，正在刷新服务器。":"已收藏，正在刷新服务器。"; }
+    else s.status="已收藏，Steam 查询暂不可用，可稍后手动刷新。";
+    return key;
+}
 bool ServerGroupService::set_favorite(std::uint64_t key,bool enabled) {
     std::lock_guard<std::recursive_mutex> guard(state_->state_mutex);
     initialize(); auto& s=*state_; const auto found=s.records.find(key); if(found==s.records.end()) return false;
@@ -366,15 +414,9 @@ bool ServerGroupService::set_favorite(std::uint64_t key,bool enabled) {
 void ServerGroupService::record_played(std::uint32_t ip,std::uint16_t port,const std::string& map) {
     std::lock_guard<std::recursive_mutex> guard(state_->state_mutex);
     if(!ip || !port) return;
-    initialize(); auto& s=*state_; const auto key=(static_cast<std::uint64_t>(ip)<<16)|port;
-    if(!s.records.count(key) && !s.cleared_favorites.count(key) && s.reserved_size()>=5000) {
-        const auto expired=std::find_if(s.records.begin(),s.records.end(),[&](const auto& item) { return !item.second.favorite && item.second.played_at.empty() && !s.cleared_favorites.count(item.first); });
-        if(expired==s.records.end()) { s.status="服务器记录已满，无法添加新的游玩历史。"; return; }
-        s.records.erase(expired);
-    }
-    auto found=s.records.find(key);
-    if(found==s.records.end()) { GroupServer entry; entry.ip=ip; entry.port=port; entry.query_port=port; entry.sources=0; found=s.records.emplace(key,std::move(entry)).first; }
-    auto& server=found->second; server.sources|=server_source_bit(ServerSource::History); server.played_at=now_timestamp();
+    initialize(); auto& s=*state_; auto* entry=s.ensure_record(ip,port);
+    if(!entry) { s.status="服务器记录已满，无法添加新的游玩历史。"; return; }
+    auto& server=*entry; server.sources|=server_source_bit(ServerSource::History); server.played_at=now_timestamp();
     server.last_played=static_cast<std::uint32_t>(std::time(nullptr));
     if(!map.empty()) {
         const auto actual=std::filesystem::u8path(map).stem().u8string();
@@ -382,7 +424,10 @@ void ServerGroupService::record_played(std::uint32_t ip,std::uint16_t port,const
         if(s.maps_indexed) s.classify(server);
     }
     std::string error;
-    if(s.api.load(error)) if(void* mm=s.api.get_matchmaking()) s.api.add_favorite(mm,550,ip,port,server.query_port?server.query_port:port,2,server.last_played);
+    if(s.api.load(error)) {
+        if(void* mm=s.api.get_matchmaking()) s.api.add_favorite(mm,550,ip,port,server.query_port?server.query_port:port,2,server.last_played);
+        s.queue_refresh(server.key());
+    }
     s.changed(); s.save();
 }
 ServerSource ServerGroupService::search_source() const { return state_->source; }
@@ -455,12 +500,15 @@ void ServerGroupService::tick() {
     }
     if (s.refreshing && now >= s.next_refresh) {
         while (s.jobs.size() < 4 && !s.refresh_queue.empty()) {
-            const auto key = s.refresh_queue.front(); s.refresh_queue.pop_front(); auto& server = s.records[key]; server.error.clear();
+            const auto request=s.refresh_queue.front(); s.refresh_queue.pop_front(); const auto key=request.key;
+            const auto found=s.records.find(key);
+            if(found==s.records.end()) { ++s.refresh_done; continue; }
+            auto& server=found->second; server.error.clear();
             auto job = std::make_unique<State::Job>(); job->key = key; job->token = ++s.next_token; job->started = now;
             job->ping_sink = std::make_unique<State::Ping>(&s, s.refresh_generation, job->token, key);
             job->ping = s.api.ping(s.api.instance, server.ip, server.query_port ? server.query_port : server.port, job->ping_sink.get());
             if (job->ping == -1) job->ping_done = true;
-            if (s.refresh_details) {
+            if (request.details) {
                 job->rules_sink = std::make_unique<State::Rules>(&s, s.refresh_generation, job->token, key);
                 job->players_sink = std::make_unique<State::Players>(&s, s.refresh_generation, job->token, key);
                 job->rules_done = job->players_done = false;

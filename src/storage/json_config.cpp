@@ -61,14 +61,14 @@ void strings(const Json& j,const char* name,std::vector<std::string>& value,std:
 std::string dump(Json root) { return root.dump(2)+'\n'; }
 }
 std::string config_json(const FilterConfig& v,const std::string& source) {
-    auto j=header("screening"); j["source_config"]=source; j["search"]=search_json(v.search);
+    auto j=header("screening"); j["source_config"]=source; j["search"]=search_json(v.search); j["verify_entry"]=v.verify_entry;
     j["display"]={{"campaign_filter",static_cast<int>(v.display.campaign_filter)},{"state",v.display.state},
         {"difficulty",v.display.difficulty},{"hide_invalid_counts",v.hide_invalid_counts},{"keyword",v.keyword}};
     return dump(j);
 }
 bool parse_config_json(const std::string& text,FilterConfig& v,std::string& error,std::string* source) {
     return parse(error,[&] { const auto j=document(text,"screening"); FilterConfig loaded; std::string origin;
-        field(j,"source_config",origin); read_search(j.at("search"),loaded.search);
+        field(j,"source_config",origin); field(j,"verify_entry",loaded.verify_entry); read_search(j.at("search"),loaded.search);
         if(j.contains("display")) { const auto& d=j.at("display"); int campaign=0; field(d,"campaign_filter",campaign);
             loaded.display.campaign_filter=static_cast<CampaignFilter>(campaign); field(d,"state",loaded.display.state);
             field(d,"difficulty",loaded.display.difficulty); field(d,"hide_invalid_counts",loaded.hide_invalid_counts); field(d,"keyword",loaded.keyword); }
