@@ -2,9 +2,10 @@
 #include <cmath>
 
 namespace lobbyscreening {
-bool EntryCheck::start(std::uint64_t lobby,const MatchSettings& settings) {
+bool EntryCheck::start(std::uint64_t lobby,const MatchSettings& settings,bool close_after_entry) {
     if(!lobby) return false;
     lobby_=lobby; settings_=settings; phase_=EntryPhase::Lobby; present_=false;
+    close_after_entry_=close_after_entry;close_deadline_=0;
     message_="正在确认大厅是否可加入。";
     return true;
 }
@@ -12,8 +13,9 @@ bool EntryCheck::active() const { return phase_==EntryPhase::Lobby || phase_==En
 void EntryCheck::fail(std::string reason) { phase_=EntryPhase::Failed; message_=std::move(reason); }
 void EntryCheck::skip() { phase_=EntryPhase::Skipped; message_="已跳过检查，交由游戏继续连接。"; }
 void EntryCheck::leave() { phase_=EntryPhase::Leaving; message_="正在离开大厅并结束检查。"; }
-void EntryCheck::update(const EntryObservation& o) {
-    if(phase_==EntryPhase::Idle || phase_==EntryPhase::Cancelled) return;
+void EntryCheck::update(const EntryObservation& o,std::uint64_t now) {
+    if(phase_==EntryPhase::Idle || phase_==EntryPhase::Cancelled || phase_==EntryPhase::Complete) return;
+    if(!now)now=o.game.sampled_ms;
     // An absent sample before the first lobby reply is ordinary pending entry.
     // After admission (or explicit Leave), confirmed absence ends monitoring.
     const bool disconnected=o.game.target_confirmed && o.game.connection==ConnectionState::Disconnected;
@@ -33,8 +35,11 @@ void EntryCheck::update(const EntryObservation& o) {
     if(phase_==EntryPhase::Map) {
         if(!o.game.target_confirmed || o.game.connection!=ConnectionState::Playing || !o.game.received_data) return;
         phase_=EntryPhase::Quality;
+        if(close_after_entry_)close_deadline_=now+10000;
     }
-    // Live information only. No deadlines, delayed verdicts or automatic close.
+    if(close_after_entry_ && close_deadline_ && now>=close_deadline_){phase_=EntryPhase::Complete;message_="已进入游戏，入厅检查完成。";return;}
+    // Admission and map loading have no timeout. Quality stays informational;
+    // optional UI completion is handled by the close deadline above.
     if(!o.game.target_confirmed || o.game.connection!=ConnectionState::Playing || !o.game.received_data || o.game.timing_out) {
         message_="等待当前服务器的网络数据。"; return;
     }

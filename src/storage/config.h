@@ -1,5 +1,6 @@
 #pragma once
 #include "core/core.h"
+#include "core/type_filter.h"
 #include "storage/storage.h"
 #include "core/window_placement.h"
 #include <filesystem>
@@ -13,6 +14,10 @@ struct FilterConfig {
     SearchOptions display;
     bool hide_invalid_counts = false;
     bool verify_entry = false;
+    bool fetch_server_data = false;
+    bool hide_without_server_data = false;
+    bool type_filters_enabled = false;
+    std::vector<TypedFilterRule> type_filters;
     std::string keyword;
 };
 
@@ -54,6 +59,7 @@ struct AppSettings {
     std::array<float,3> hosting_left_panes{2,1,1};
     std::array<float,3> channel_panes{.44f,.30f,.26f};
     float channel_list_ratio = .75f;
+    float channel_details_ratio = 2.f/3.f;
     float room_width_ratio = .5f;
     float room_players_ratio = .5f;
     CompactPlacement compact_placement;

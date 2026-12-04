@@ -137,6 +137,7 @@ private:
 class Catalog {
 public:
     void merge(const Batch& batch);
+    bool refresh(Lobby lobby, const std::string& timestamp);
     void clear();
     void update_install_states(const std::function<InstallState(const Lobby&)>& determine);
     const std::map<std::uint64_t, LobbyRecord>& records() const { return records_; }

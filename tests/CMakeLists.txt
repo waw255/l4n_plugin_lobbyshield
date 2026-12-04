@@ -7,6 +7,8 @@ function(add_lobby_unit_test name)
 endfunction()
 
 add_lobby_unit_test(core_tests lobby_core)
+add_lobby_unit_test(type_filter_tests lobby_core)
+add_lobby_unit_test(l4d2_protocol_tests lobby_core)
 add_lobby_unit_test(matching_tests lobby_core)
 add_lobby_unit_test(hosting_tests lobby_core)
 add_lobby_unit_test(entry_check_tests lobby_core)
@@ -122,6 +124,13 @@ target_link_libraries(steam_concurrency_tests PRIVATE lobby_core)
 target_compile_options(steam_concurrency_tests PRIVATE /UNDEBUG)
 add_test(NAME steam_concurrency_tests COMMAND steam_concurrency_tests $<TARGET_FILE:fake_steam>)
 
+add_executable(channel_data_tests integration/channel_data_tests.cpp
+    "${plugin_sources}/steam/lobby_probe.cpp" "${plugin_sources}/steam/probe_fetch.cpp"
+    "${plugin_sources}/steam/channel_data.cpp" "${plugin_sources}/steam/steam.cpp" "${plugin_sources}/steam/room.cpp")
+target_link_libraries(channel_data_tests PRIVATE lobby_core)
+target_compile_options(channel_data_tests PRIVATE /UNDEBUG)
+add_test(NAME channel_data_tests COMMAND channel_data_tests $<TARGET_FILE:fake_steam>)
+
 add_executable(server_api_tests integration/server_api_tests.cpp
     "${plugin_sources}/steam/steam_server_api.cpp" "${plugin_sources}/steam/steam.cpp")
 target_link_libraries(server_api_tests PRIVATE lobby_core)
@@ -140,13 +149,13 @@ target_include_directories(d3d_host PRIVATE "${plugin_sources}")
 target_link_libraries(d3d_host PRIVATE lobby_core d3d9 user32 imm32)
 set(host_arguments $<TARGET_FILE:LobbyScreening> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib>)
 add_test(NAME d3d_host COMMAND d3d_host ${host_arguments})
-add_test(NAME ime_integration COMMAND d3d_host ${host_arguments} --ime)
-add_test(NAME ime_integration_ansi COMMAND d3d_host ${host_arguments} --ime-ansi)
+add_test(NAME ime_integration COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --ime)
+add_test(NAME ime_integration_ansi COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --ime-ansi)
 add_test(NAME controls_ui COMMAND d3d_host ${host_arguments} --controls)
 add_test(NAME hotkey_restart COMMAND d3d_host ${host_arguments} --hotkey-restart)
 add_test(NAME maximize_restore COMMAND d3d_host ${host_arguments} --maximize-restore)
-add_test(NAME layout_ui COMMAND d3d_host ${host_arguments} --layout-check $<TARGET_FILE:fake_steam>)
-add_test(NAME profile_ui COMMAND d3d_host ${host_arguments} --profiles $<TARGET_FILE:fake_steam>)
+add_test(NAME layout_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --layout-check $<TARGET_FILE:fake_steam>)
+add_test(NAME profile_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --profiles $<TARGET_FILE:fake_steam>)
 add_test(NAME matching_ui COMMAND d3d_host ${host_arguments} --matching-check $<TARGET_FILE:fake_steam>)
 add_test(NAME server_group_ui COMMAND d3d_host ${host_arguments} --group-check $<TARGET_FILE:fake_steam>)
 add_test(NAME hosting_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --hosting-check $<TARGET_FILE:fake_steam>)
@@ -154,8 +163,9 @@ add_test(NAME hosting_recovery_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixt
 add_test(NAME server_history_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --server-history-check $<TARGET_FILE:fake_steam>)
 add_test(NAME search_scheduling_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --search-scheduling-check $<TARGET_FILE:fake_steam>)
 add_test(NAME channel_entry_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --channel-entry-check $<TARGET_FILE:fake_steam>)
+add_test(NAME channel_pipeline_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --channel-pipeline-check $<TARGET_FILE:fake_steam>)
 set_tests_properties(d3d_host ime_integration ime_integration_ansi controls_ui hotkey_restart
-    maximize_restore layout_ui profile_ui matching_ui server_group_ui hosting_ui hosting_recovery_ui server_history_ui search_scheduling_ui channel_entry_ui PROPERTIES SKIP_RETURN_CODE 77)
+    maximize_restore layout_ui profile_ui matching_ui server_group_ui hosting_ui hosting_recovery_ui server_history_ui search_scheduling_ui channel_entry_ui channel_pipeline_ui PROPERTIES SKIP_RETURN_CODE 77)
 
 # Directory cleanup must not change where existing tests create their artifacts.
 get_property(lobby_tests DIRECTORY PROPERTY TESTS)

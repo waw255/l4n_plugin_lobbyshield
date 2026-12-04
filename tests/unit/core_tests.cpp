@@ -214,6 +214,15 @@ int wmain(int argc, wchar_t** argv) {
     assert(catalog.records().begin()->second.observations == 2);
     assert(catalog.records().begin()->second.lobby.value("members:numplayers") == "1");
     assert(catalog.records().begin()->second.lobby.value("missing").empty());
+    const auto previous_record=catalog.records().begin()->second;
+    auto refreshed_lobby=previous_record.lobby;refreshed_lobby.members=4;
+    const auto revision_before_refresh=catalog.revision();
+    assert(catalog.refresh(refreshed_lobby,"2026-01-01T00:00:02Z"));
+    const auto& refreshed_record=catalog.records().begin()->second;
+    assert(refreshed_record.lobby.members==4 && refreshed_record.observations==previous_record.observations);
+    assert(refreshed_record.first_seen==previous_record.first_seen && refreshed_record.search_order==previous_record.search_order);
+    assert(refreshed_record.last_seen=="2026-01-01T00:00:02Z" && catalog.revision()==revision_before_refresh+1);
+    refreshed_lobby.id=0;assert(!catalog.refresh(refreshed_lobby,"ignored") && catalog.records().size()==1);
     assert(!timed_out(100, 25099, 25000));
     assert(timed_out(100, 25100, 25000));
     assert(!timed_out(100, 99, 25000));

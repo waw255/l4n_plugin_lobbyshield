@@ -100,6 +100,7 @@ public:
     std::vector<CampaignInfo> official_campaigns() const { return installed_maps_.official_campaigns(); }
     void scan_installed_maps();
     bool lobby_server(std::uint64_t lobby, std::uint32_t& ip, std::uint16_t& port) const;
+    bool update_lobby(Lobby lobby);
     void use_increasing_round_delay(bool enabled) { increasing_round_delay_=enabled; }
     unsigned int round_delay_seconds() const { return round_delay_seconds_; }
 private:

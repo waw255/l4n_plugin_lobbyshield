@@ -64,11 +64,19 @@ std::string config_json(const FilterConfig& v,const std::string& source) {
     auto j=header("screening"); j["source_config"]=source; j["search"]=search_json(v.search); j["verify_entry"]=v.verify_entry;
     j["display"]={{"campaign_filter",static_cast<int>(v.display.campaign_filter)},{"state",v.display.state},
         {"difficulty",v.display.difficulty},{"hide_invalid_counts",v.hide_invalid_counts},{"keyword",v.keyword}};
+    j["fetch_server_data"]=v.fetch_server_data;j["hide_without_server_data"]=v.hide_without_server_data;
+    j["type_filters"]={{"enabled",v.type_filters_enabled},{"rules",Json::array()}};
+    for(const auto& r:v.type_filters)j["type_filters"]["rules"].push_back({{"type",static_cast<int>(r.type)},{"enabled",r.enabled},{"text",r.text}});
     return dump(j);
 }
 bool parse_config_json(const std::string& text,FilterConfig& v,std::string& error,std::string* source) {
     return parse(error,[&] { const auto j=document(text,"screening"); FilterConfig loaded; std::string origin;
         field(j,"source_config",origin); field(j,"verify_entry",loaded.verify_entry); read_search(j.at("search"),loaded.search);
+        field(j,"fetch_server_data",loaded.fetch_server_data);field(j,"hide_without_server_data",loaded.hide_without_server_data);
+        if(j.contains("type_filters")){const auto& t=j.at("type_filters");field(t,"enabled",loaded.type_filters_enabled);
+            if(t.contains("rules")){require(t.at("rules").is_array() && t.at("rules").size()<=128);
+                for(const auto& r:t.at("rules")){TypedFilterRule rule;int type=0;field(r,"type",type);require(type>=0 && type<=2);rule.type=static_cast<FilterType>(type);
+                    field(r,"enabled",rule.enabled);field(r,"text",rule.text);loaded.type_filters.push_back(std::move(rule));}}}
         if(j.contains("display")) { const auto& d=j.at("display"); int campaign=0; field(d,"campaign_filter",campaign);
             loaded.display.campaign_filter=static_cast<CampaignFilter>(campaign); field(d,"state",loaded.display.state);
             field(d,"difficulty",loaded.display.difficulty); field(d,"hide_invalid_counts",loaded.hide_invalid_counts); field(d,"keyword",loaded.keyword); }
@@ -97,6 +105,7 @@ std::string config_json(const AppSettings& v) {
     j["matching_left_panes"]=v.matching_left_panes; j["channel_panes"]=v.channel_panes;
     j["hosting_panes"]=v.hosting_panes; j["hosting_left_panes"]=v.hosting_left_panes;
     j["channel_list_ratio"]=v.channel_list_ratio;
+    j["channel_details_ratio"]=v.channel_details_ratio;
     j["room_width_ratio"]=v.room_width_ratio; j["room_players_ratio"]=v.room_players_ratio;
     j["compact_position"]={{"preset",v.compact_placement.preset},{"x",v.compact_placement.x},{"y",v.compact_placement.y}};
     return dump(j);
@@ -115,6 +124,7 @@ bool parse_config_json(const std::string& text,AppSettings& v,std::string& error
         field(j,"matching_left_panes",loaded.matching_left_panes); field(j,"channel_panes",loaded.channel_panes);
         field(j,"hosting_panes",loaded.hosting_panes); field(j,"hosting_left_panes",loaded.hosting_left_panes);
         field(j,"channel_list_ratio",loaded.channel_list_ratio);
+        field(j,"channel_details_ratio",loaded.channel_details_ratio);
         field(j,"room_width_ratio",loaded.room_width_ratio); field(j,"room_players_ratio",loaded.room_players_ratio);
         if(j.contains("compact_position")) { const auto& p=j.at("compact_position");
             field(p,"preset",loaded.compact_placement.preset); field(p,"x",loaded.compact_placement.x); field(p,"y",loaded.compact_placement.y); }

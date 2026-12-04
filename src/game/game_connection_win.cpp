@@ -1,4 +1,5 @@
 #include "game/game_connection.h"
+#include "steam/l4d2_protocol.h"
 #include <array>
 #include <fstream>
 #include <vector>
@@ -68,6 +69,26 @@ std::uintptr_t matchmaking_base() {
     const auto base = reinterpret_cast<std::uintptr_t>(module);
     return supported && validate_matchmaking_layout(local_read, base) ? base : 0;
 }
+struct RawJoinProfile { std::uint32_t version = 0; std::uint64_t dlc = 0; char update[65]{}; };
+bool local_join_profile(std::uintptr_t base, RawJoinProfile& out) {
+    // Same three read-only sources used by the verified native serializer and
+    // InitializeGameSettings. Kept behind its SHA-256/layout gate, not guessed
+    // from an app build ID or a captured user's packet.
+    __try {
+        const auto services = *reinterpret_cast<std::uintptr_t*>(base + 0x649c4);
+        const auto title = *reinterpret_cast<std::uintptr_t*>(services + 0x54);
+        if (!title) return false;
+        const auto table = *reinterpret_cast<std::uintptr_t**>(title);
+        using Version = std::uint32_t (__thiscall*)(void*);
+        using Dlc = std::uint64_t (__cdecl*)();
+        using Update = const char* (__cdecl*)();
+        out.version = reinterpret_cast<Version>(table[5])(reinterpret_cast<void*>(title));
+        out.dlc = reinterpret_cast<Dlc>(base + 0x9400)();
+        const auto value = reinterpret_cast<Update>(base + 0x94f0)();
+        return value && strnlen_s(value, sizeof(out.update)) < sizeof(out.update) &&
+            strcpy_s(out.update, value) == 0 && out.version != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 std::optional<HostProfile> session_gameplay(std::uintptr_t base, std::uintptr_t session) {
     std::uint32_t values = 0;
     // Both verified GetSessionSettings getters return session + 8.
@@ -125,6 +146,16 @@ std::uintptr_t search_failure_window() {
     const auto confirmation=reinterpret_cast<std::uintptr_t>(get_window(reinterpret_cast<void*>(panel),&confirmation_type));
     return native_search_failure_dialog(local_read,base,lobby,confirmation)?confirmation:0;
 }
+}
+
+bool read_lab_join_profile(L4d2JoinProfile& profile, std::string& error) {
+    const auto base = matchmaking_base();
+    RawJoinProfile value;
+    if (!base || !local_join_profile(base, value)) {
+        error = "当前客户端的 L4D2 握手身份尚未通过只读校验；仍可观察 Steam 大厅。";
+        return false;
+    }
+    profile = {value.version, value.dlc, value.update}; error.clear(); return true;
 }
 
 bool dismiss_native_search_failure() {

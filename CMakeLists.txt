@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LobbyScreening VERSION 1.2 LANGUAGES CXX)
+project(LobbyScreening VERSION 1.3 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "LobbyScreening requires 32-bit MSVC on Windows")
