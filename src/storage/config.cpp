@@ -8,6 +8,9 @@ namespace lobbyscreening {
 namespace {
 
 bool valid_config(const FilterConfig& config, std::string& error, bool allow_draft) {
+    if(config.type_filters.size()>128 || std::any_of(config.type_filters.begin(),config.type_filters.end(),[](const auto& r){
+        return static_cast<int>(r.type)<0 || static_cast<int>(r.type)>2 || r.text.size()>8192 || r.text.find('\0')!=std::string::npos;
+    })){error="类型筛选规则数量、类型或长度无效。";return false;}
     auto search = config.search;
     if (allow_draft) {
         search.result_limit = (std::clamp)(search.result_limit, 1, 50);
@@ -43,7 +46,9 @@ bool ensure_default_config(const std::filesystem::path& directory, std::string& 
 
 bool same_filter_config(const FilterConfig& first, const FilterConfig& second) {
     return same_search_options(first.search, second.search) && same_search_options(first.display, second.display) &&
-           first.hide_invalid_counts == second.hide_invalid_counts && first.verify_entry == second.verify_entry && first.keyword == second.keyword;
+           first.hide_invalid_counts == second.hide_invalid_counts && first.verify_entry == second.verify_entry && first.keyword == second.keyword &&
+           first.fetch_server_data==second.fetch_server_data && first.hide_without_server_data==second.hide_without_server_data &&
+           first.type_filters_enabled==second.type_filters_enabled && first.type_filters==second.type_filters;
 }
 
 bool save_filter_config(const std::filesystem::path& path, const FilterConfig& config, std::string& error, const std::string& source, bool allow_draft, SaveMode mode) {
@@ -55,7 +60,7 @@ bool save_filter_config(const std::filesystem::path& path, const FilterConfig& c
 
 bool load_filter_config(const std::filesystem::path& path, FilterConfig& config, std::string& error, std::string* source, bool allow_draft) {
     std::string content;
-    if(!read_storage_file(path,content,256*1024,error)) return false;
+    if(!read_storage_file(path,content,2*1024*1024,error)) return false;
     FilterConfig loaded; std::string origin;
     if(!parse_config_json(content,loaded,error,&origin) || origin.size()>255 || origin.find('\0')!=std::string::npos || !valid_config(loaded,error,allow_draft)) return false;
     // This channel option was removed; keep the loaded profile's visible state accurate.
@@ -140,6 +145,7 @@ bool valid_app_settings(const AppSettings& settings) {
         std::isfinite(settings.room_width_ratio) && settings.room_width_ratio>=.15f && settings.room_width_ratio<=.85f &&
         std::isfinite(settings.room_players_ratio) && settings.room_players_ratio>=.15f && settings.room_players_ratio<=.85f &&
         std::isfinite(settings.channel_list_ratio) && settings.channel_list_ratio>=.15f && settings.channel_list_ratio<=.85f &&
+        std::isfinite(settings.channel_details_ratio) && settings.channel_details_ratio>=.15f && settings.channel_details_ratio<=.85f &&
         settings.compact_placement.preset>=0 && settings.compact_placement.preset<=9 &&
         settings.compact_placement.x>=0 && settings.compact_placement.x<=100000 && settings.compact_placement.y>=0 && settings.compact_placement.y<=100000 &&
         valid_panes(settings.matching_panes) && valid_panes(settings.server_panes) &&

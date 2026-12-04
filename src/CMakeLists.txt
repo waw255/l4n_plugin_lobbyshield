@@ -2,11 +2,14 @@
 add_library(lobby_core STATIC
     core/core.cpp
     core/entry_check.cpp
+    core/type_filter.cpp
     core/hosting.cpp
     core/matching.cpp
     core/time_format.cpp
     game/game_connection.cpp
     game/lobby_context.cpp
+    steam/l4d2_protocol.cpp
+    steam/probe_route.cpp
     maps/campaign_info.cpp
     maps/installed_maps.cpp
     server/server_group.cpp
@@ -36,6 +39,9 @@ target_include_directories(lobby_widgets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" ${
 add_library(LobbyScreening SHARED
     plugin/plugin.cpp
     steam/room.cpp
+    steam/lobby_probe.cpp
+    steam/probe_fetch.cpp
+    steam/channel_data.cpp
     steam/steam.cpp
     steam/steam_server_api.cpp
     game/game_connection_bridge.cpp

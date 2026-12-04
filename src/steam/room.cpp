@@ -1,4 +1,5 @@
 #include "steam/room.h"
+#include "steam/probe_route.h"
 #include <algorithm>
 #include <cstring>
 #include <iterator>
@@ -122,6 +123,7 @@ bool RoomController::adopt(std::uint64_t lobby, const HostProfile& profile, std:
 }
 
 bool RoomController::observe(std::uint64_t lobby, std::string& error) {
+    if (probe_route::owns(lobby)) { error = "该大厅正在获取服务器数据。"; return false; }
     if (!lobby || !listen(error)) return false;
     // Read membership first. Observing another player's lobby never joins it or changes its metadata.
     const int count = (std::clamp)(member_count_(matchmaking_, lobby), 0, 250);
@@ -206,6 +208,7 @@ void RoomController::receive(int callback, const void* data, bool failed, std::u
         event.value = static_cast<unsigned int>(value.result);
     } else if (data && callback == 504) {
         const auto& value = *static_cast<const LobbyEnter*>(data);
+        if (probe_route::ignores_enter(value.lobby)) return;
         event.lobby = value.lobby;
         event.value = value.response;
     } else if (data && callback == 505) {
@@ -251,6 +254,7 @@ void RoomController::tick() {
                 refresh_members();
             }
         } else if (event.callback == 504 && !event.failed) {
+            if (probe_route::ignores_enter(event.lobby)) continue;
             last_entered_lobby_ = event.lobby;
             last_entered_result_ = event.value;
             ++enter_generation_;

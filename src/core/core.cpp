@@ -135,6 +135,14 @@ void Planner::observe(const Batch& batch) {
     }
 }
 
+bool Catalog::refresh(Lobby lobby,const std::string& timestamp) {
+    const auto found=records_.find(lobby.id);
+    if(found==records_.end())return false;
+    found->second.lobby=std::move(lobby);
+    found->second.last_seen=timestamp;
+    ++revision_;
+    return true;
+}
 void Catalog::clear() { records_.clear(); evicted_ = 0; next_order_=0; ++revision_; }
 
 void Catalog::update_install_states(const std::function<InstallState(const Lobby&)>& determine) {

@@ -8,6 +8,10 @@
 #include <string>
 
 namespace lobbyscreening {
+struct L4d2JoinProfile;
+// Read only the current title's wire version, DLC mask and title-update string.
+// Does not create/join a native session or issue game commands.
+bool read_lab_join_profile(L4d2JoinProfile& profile, std::string& error);
 
 struct ServerEndpoint {
     std::uint32_t ip = 0;

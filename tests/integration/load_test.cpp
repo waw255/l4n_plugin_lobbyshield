@@ -12,6 +12,7 @@ int wmain(int argc, wchar_t** argv) {
     auto factory = reinterpret_cast<Factory>(GetProcAddress(module, "GetL4NPluginInstance"));
     if (!factory) return 4;
     if (GetProcAddress(module,"HostingFixtureControl") || GetProcAddress(module,"HostingFixtureInspect") || GetProcAddress(module,"ServerBrowserFixtureInspect") || GetProcAddress(module,"ChannelFixtureControl") || GetProcAddress(module,"ChannelFixtureInspect")) return 6;
+    if (GetProcAddress(module,"ChannelFixtureRect") || GetProcAddress(module,"ChannelFixtureReveal")) return 6;
     IL4NPlugin* plugin = factory();
     if (!plugin || plugin->GetInterfaceVersion() != 1 || std::strcmp(plugin->GetName(), "LobbyScreening") != 0 ||
         std::strcmp(plugin->GetVersion(), lobbyscreening::version) != 0) return 5;

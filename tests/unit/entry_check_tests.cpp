@@ -59,5 +59,13 @@ int main() {
     check.start(100,settings); check.update(room); check.start(100,settings);
     assert(check.phase()==EntryPhase::Lobby && !check.present());
     check.start(200,settings); assert(check.lobby()==200 && !check.can_skip());
-    std::cout<<"Untimed channel status, live membership actions, restart, skip and leave passed\n";
+    check.start(300,settings,true);check.update(room,100);check.update(game(200),200);
+    assert(check.phase()==EntryPhase::Quality && check.remaining_close_ms(200)==10000);
+    check.update(game(500,500,.6,.6),500);assert(check.remaining_close_ms(500)==9700);
+    check.update({},10199);assert(check.phase()==EntryPhase::Quality);
+    check.update({},10200);assert(check.phase()==EntryPhase::Complete && !check.busy());
+    check.update(game(20000),20000);assert(check.phase()==EntryPhase::Complete);
+    check.start(300,settings,true);check.update(room,100);check.update(game(200),200);
+    check.update(absent,300);assert(check.phase()==EntryPhase::Cancelled && !check.busy());
+    std::cout<<"Untimed admission, membership, restart, skip and one-shot ten-second completion passed\n";
 }

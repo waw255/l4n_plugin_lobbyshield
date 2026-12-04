@@ -7,6 +7,9 @@
 #include "core/matching.h"
 #include "core/entry_check.h"
 #include "steam/room.h"
+#include "steam/channel_data.h"
+#include "steam/probe_route.h"
+#include <functional>
 #include "game/native_lobby.h"
 #include "steam/steam.h"
 #include "steam/steam_server_api.h"
@@ -121,6 +124,20 @@ struct OverlayState {
     std::uint64_t channel_generation=0,channel_enter_generation=0,channel_join_started=0,channel_retry_after=0,channel_server_refresh=0;
     std::uintptr_t channel_ready_session=0;
     ServerEndpoint channel_server;
+    ServerEndpoint channel_expected;
+    ConnectionIdentity channel_baseline;
+    std::optional<ConnectionIdentity> channel_rejected;
+    std::string channel_failure;
+    bool channel_pending_probe=false;
+    ui_panel::CompactState channel_compact;
+    TypedFilterSet channel_rules;
+    std::uint64_t channel_rules_seen=~0ULL,channel_data_seen=~0ULL;
+    bool channel_hidden_seen=false,channel_fetch_seen=false,channel_sort_ip=false;
+    int channel_add_type=0;
+    FilterConfig channel_cached_config;
+    std::vector<std::uint64_t> channel_candidates;
+    struct RuleVerdict {std::size_t observations=0;std::uint64_t data=0,rules=0;bool accepted=true;std::string reason;};
+    std::map<std::uint64_t,RuleVerdict> channel_verdicts;
     std::string channel_action_message;
     ui_panel::CompactState compact_panel;
     bool manual_join_open=false,manual_join_pending=false;
@@ -268,6 +285,19 @@ HostServerMatch host_server_match;
 LobbyContextTracker lobby_context;
 bool lobby_is_host() { return lobby_context.context().host(); }
 bool lobby_present() { return lobby_context.context().has_lobby(); }
+// Actual widget bounds used by the offline host; production keeps no registry.
+#ifdef LOBBYSCREENING_UI_FIXTURE
+std::map<std::string,ImVec4> channel_widget_bounds;
+std::map<std::string,ImGuiWindow*> channel_widget_owners;
+#endif
+void channel_widget(const char* name) {
+#ifdef LOBBYSCREENING_UI_FIXTURE
+    const auto p=ImGui::GetItemRectMin(),size=ImGui::GetItemRectSize();channel_widget_bounds[name]={p.x,p.y,size.x,size.y};
+    channel_widget_owners[name]=ImGui::GetCurrentWindow();
+#else
+    (void)name;
+#endif
+}
 std::optional<ServerEndpoint> host_expected_server() {
     const auto target=host_server_match.target();
     if(!host_server_match.active() || host_server_match.local() || !target) return std::nullopt;
@@ -319,6 +349,19 @@ GameConnectionBridge game_connection_bridge(overlay_connection_sample, overlay_d
 GameConnectionSnapshot game_connection;
 MatchObservation match_observation;
 NativeLobbyBridge native_lobby_bridge(overlay_native_command);
+std::function<void()> pending_native_entry;
+ProbeEnvironment probe_environment() {
+    const auto now=GetTickCount64();ProbeEnvironment e;
+    e.task_running=match_session.active() || ui.match_start_pending || host_server_match.active() || channel_entry.busy() || ui.host_creating || ui.host_closing || native_lobby_bridge.busy() || static_cast<bool>(pending_native_entry);
+    e.native_lobby=room().lobby() || ui.host_session || game_connection.native_session;
+    e.connected=!game_connection.background && (game_connection.signon>0 || game_connection.identity.channel);
+    e.known=game_connection.fresh(now) && game_connection.native_fresh(now);return e;
+}
+bool defer_native_entry(std::function<void()> action) {
+    channel_data().stop();
+    if(!channel_data().busy())return false;
+    pending_native_entry=std::move(action);ui_message="正在清理服务器数据获取，随后继续操作。";return true;
+}
 
 // --- 输入路由、中文输入与 D3D 初始化 ---
 unsigned int encode_hotkey(const Hotkey& hotkey) {
@@ -592,6 +635,7 @@ bool initialize(IDirect3DDevice9* device) {
     if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
     ImGui::StyleColorsDark();
     theme_settings::initialize(std::filesystem::path(plugin_directory())/L"LobbyScreening");
+    channel_data().set_profile_reader(&read_lab_join_profile);
     ui_theme::apply(theme_settings::current());
     auto& style=ImGui::GetStyle();
     style.FramePadding=ImVec2(4,3);
@@ -683,13 +727,37 @@ bool row_clicked(const ImVec2& start, float height, bool selected) {
     return ui_list::Row(start,height,selected,false)==ui_list::RowAction::Select;
 }
 
-void draw_lobby(const LobbyRecord& record) {
+void draw_lobby_fields(const char* id,const FilterFields& fields) {
+    if(!ImGui::BeginTable(id,2,ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg))return;
+    ImGui::TableSetupColumn("字段",ImGuiTableColumnFlags_WidthStretch,1);
+    ImGui::TableSetupColumn("值",ImGuiTableColumnFlags_WidthStretch,1.3f);
+    ImGui::TableHeadersRow();
+    for(const auto& field:fields) {
+        ImGui::PushID(field.first.c_str());ImGui::TableNextRow();ImGui::TableNextColumn();
+        ui_text::TextWrapped("%s",readable(field.first).c_str());ImGui::TableNextColumn();
+        ui_text::TextWrapped("%s",readable(field.second).c_str());ImGui::PopID();
+    }
+    ImGui::EndTable();
+}
+void draw_lobby(const LobbyRecord& record,const ChannelServerData* server=nullptr) {
     const Lobby& lobby = record.lobby;
     const auto type = campaign_type(lobby);
     ui_text::TextDisabled("大厅 ID"); ImGui::SameLine(); ui_text::TextColored(ui_theme::color("Info"),"%llu",static_cast<unsigned long long>(lobby.id));
+    if(server && !server->refresh_error.empty()) {
+        ui_text::TextColored(ui_theme::color("Error"),"刷新失败，保留上次数据。");
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",server->refresh_error.c_str());
+        channel_widget("server_refresh_error");
+    }
     if(ImGui::BeginTable("lobby_summary",ImGui::GetContentRegionAvail().x>330*current_scale?2:1,ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings)) {
         const auto fact=[](const char* label,const std::string& value) { ImGui::TableNextColumn(); ImGui::PushID(label); ImGui::TextDisabled("%s",label); ui_text::TextWrapped("%s",value.c_str()); ImGui::PopID(); };
-        fact("人数 / 上限",(lobby.members>=0?std::to_string(lobby.members):"---")+" / "+(lobby.limit>0?std::to_string(lobby.limit):"---"));
+        if(server && server->received) {
+            fact("IP:端口",server->endpoint.valid()?ip_text(server->endpoint.ip)+":"+std::to_string(server->endpoint.port):"---");
+            channel_widget("server_address");
+            fact("实际人数 / 上限",(server->players?std::to_string(*server->players):"---")+" / "+(server->slots?std::to_string(*server->slots):"---"));
+            channel_widget("server_players");
+            if(ImGui::IsItemHovered())ImGui::SetTooltip("ReplyJoinData 返回的会话人数与容量，记录于获取时；不是列表声明人数。");
+        }
+        fact(server && server->received?"声明人数 / 上限":"人数 / 上限",(lobby.members>=0?std::to_string(lobby.members):"---")+" / "+(lobby.limit>0?std::to_string(lobby.limit):"---"));
         fact("更新时间",dynamic_time(record.last_seen));
         fact("战役类型",type==CampaignType::Official?"官方":type==CampaignType::Addon?"附加":"---");
         fact("重复搜索",std::to_string(record.observations?record.observations-1:0));
@@ -697,6 +765,21 @@ void draw_lobby(const LobbyRecord& record) {
         ImGui::EndTable();
     }
     if (lobby.metadata_errors) ui_text::Text("读取失败的字段: %d", lobby.metadata_errors);
+    if(server && server->received) {
+        ImGui::SeparatorText("服务器成员");channel_widget("server_members");
+        if(!server->timestamp.empty())ui_text::TextDisabled("获取于 %s",dynamic_time(server->timestamp).c_str());
+        if(server->members.empty())ui_text::TextDisabled("返回数据未提供成员明细。");
+        else if(ImGui::BeginTable("channel_server_members",2,ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("名字",ImGuiTableColumnFlags_WidthStretch,1);
+            ImGui::TableSetupColumn("Steam ID",ImGuiTableColumnFlags_WidthStretch,1.3f);ImGui::TableHeadersRow();
+            for(const auto& member:server->members) {
+                ImGui::TableNextRow();ImGui::TableNextColumn();
+                ui_text::TextWrapped("%s",member.name.empty()?"---":readable(member.name).c_str());ImGui::TableNextColumn();
+                ui_text::TextWrapped("%s",member.steam_id?std::to_string(member.steam_id).c_str():"---");
+            }
+            ImGui::EndTable();
+        }
+    }
     ImGui::SeparatorText("全部 Steam 元数据");
     if (ImGui::BeginTable("metadata", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("字段", ImGuiTableColumnFlags_WidthFixed, 220.0f);
@@ -712,6 +795,10 @@ void draw_lobby(const LobbyRecord& record) {
             ImGui::PopID();
         }
         ImGui::EndTable();
+    }
+    if(server && server->received) {
+        ImGui::SeparatorText("服务器数据");channel_widget("server_fields");
+        draw_lobby_fields("channel_server_fields",server->fields);
     }
 }
 
@@ -831,7 +918,7 @@ void set_overlay_visible(bool show) {
         if (!message || !PostMessageW(game_window, message, generation, 0)) activation_result.store(-1);
     } else {
         visible.store(false);
-        compact_visible.store(match_session.active() || host_server_match.active());
+        compact_visible.store(match_session.active() || host_server_match.active() || channel_entry.busy());
         ui.settings_open = false;
         ui.manual_join_open = false;
         ui.manual_join_pending = false;
@@ -912,6 +999,7 @@ bool animated_button(const char* label,float width=0) {
 void filter_rows(SearchOptions& search, float scale, float field_width = 0) {
     static const int comparisons[] = {-2, -1, 0, 1, 2, 3};
     if (ImGui::Button("+ 字符串条件") && search.string_filters.size() < 32) search.string_filters.push_back({});
+    channel_widget("add_string");
     ImGui::SameLine();
     if (ImGui::Button("+ 数字条件") && search.numerical_filters.size() < 32) search.numerical_filters.push_back({});
     const auto draw_rows=[&](auto& filters,const char* id,const char* title) {
@@ -964,10 +1052,23 @@ void draw_near_filter(SearchOptions& search, float scale) {
     }
 }
 
-void same_line_if_fits(const char* label) {
+void same_line_if_fits(const char* label,bool primary=false) {
     ImGui::SameLine();
-    const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
+    const float width = primary?task_button_width(label):ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
     if (ImGui::GetContentRegionAvail().x < width) ImGui::NewLine();
+}
+void same_line_checkbox(const char* label) {
+    ImGui::SameLine();
+    if(ImGui::GetContentRegionAvail().x<ImGui::CalcTextSize(label).x+ImGui::GetFrameHeight()+ImGui::GetStyle().ItemInnerSpacing.x)ImGui::NewLine();
+}
+
+// Config switches discard every derived view, while the transport retains its
+// pending call only long enough to clean up a late Steam admission result.
+void clear_channel_view() {
+    channel_data().clear();ui.channel_fetch_seen=false;
+    controller().reset_for_config();selected_id=0;
+    ui.channel_candidates.clear();ui.channel_verdicts.clear();ui.lobby_rows.clear();
+    ui.lobby_unknown_rows=0;ui.lobby_rows_initialized=false;ui.channel_page.reset();
 }
 
 void load_screening_profile(int index) {
@@ -975,7 +1076,7 @@ void load_screening_profile(int index) {
     ui.profile_load_after[0]=GetTickCount64()+1000;
     std::string error; FilterConfig loaded; const auto path=ui.configs[index];
     if(load_filter_config(path,loaded,error)) {
-        controller().reset_for_config(); selected_id=0; ui.config=std::move(loaded); ui.loaded_config=ui.config;
+        clear_channel_view();ui.config=std::move(loaded);ui.loaded_config=ui.config;
         ui.loaded_name=utf8_from_wide(path.stem().wstring()); ui.profile_path=path; ui.builtin_profile=false; ui.search_name.clear();
         ui.selected_config=index; ui_message="旧搜索已停止并清空，请重新搜索。";
         if(!remember_profile(error,profile_source())) ui_message+=" 上次配置保存失败："+error;
@@ -985,14 +1086,15 @@ void load_screening_profile(int index) {
 void draw_config_panel() {
     ImGui::SeparatorText("筛选配置");
     if (ImGui::Button("保存配置")) { ui.save_name.clear(); ImGui::OpenPopup("保存筛选配置"); }
+    channel_widget("save_profile");
     same_line_if_fits("加载所选");
     ImGui::BeginDisabled(ui.selected_config < 0 || static_cast<std::size_t>(ui.selected_config) >= ui.configs.size());
     if(ImGui::Button("加载所选")) load_screening_profile(ui.selected_config);
+    channel_widget("load_profile");
     ImGui::EndDisabled();
     same_line_if_fits("还原默认");
     if (ImGui::Button("还原默认")) {
-        controller().reset_for_config();
-        selected_id = 0;
+        clear_channel_view();ui.channel_add_type=0;
         ui.config = FilterConfig{};
         ui.loaded_config = ui.config;
         ui.loaded_name = "内置默认";
@@ -1004,12 +1106,14 @@ void draw_config_panel() {
         std::string error;
         if (!remember_profile(error, profile_source())) ui_message += " 上次配置保存失败：" + error;
     }
+    channel_widget("restore_defaults");
     same_line_if_fits("删除配置");
     ImGui::BeginDisabled(ui.selected_config < 0 || static_cast<std::size_t>(ui.selected_config) >= ui.configs.size());
     if (ImGui::Button("删除配置")) {
         ui.delete_path = ui.configs[ui.selected_config];
         ImGui::OpenPopup("确认删除配置");
     }
+    channel_widget("delete_profile");
     ImGui::EndDisabled();
     ui_text::TextWrapped("配置已加载：%s", ui.loaded_name.c_str());
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImGui::GetStyleColorVec4(ImGuiCol_ChildBg));
@@ -1020,6 +1124,7 @@ void draw_config_panel() {
         for (std::size_t index = 0; index < ui.configs.size(); ++index) {
             const auto name = utf8_from_wide(ui.configs[index].stem().wstring());
             const auto action=ui_list::ProfileChoice(name.c_str(),ui.selected_config==static_cast<int>(index),app_settings.double_click_join);
+            channel_widget(("profile_"+name).c_str());
             if(action!=ui_list::RowAction::None) ui.selected_config=static_cast<int>(index);
             if(action==ui_list::RowAction::Activate) load_screening_profile(static_cast<int>(index));
         }
@@ -1027,7 +1132,7 @@ void draw_config_panel() {
     }
     ImGui::PopStyleColor(4);
     if (ImGui::BeginPopupModal("保存筛选配置", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ui_text::InputTextWithHint("配置名称", "例如：合作模式", &ui.save_name);
+        ui_text::InputTextWithHint("配置名称", "例如：合作模式", &ui.save_name);channel_widget("profile_name");
         if (ImGui::Button("确定")) {
             std::filesystem::path filename;
             std::string error;
@@ -1052,6 +1157,7 @@ void draw_config_panel() {
                 } else ui_message = "保存失败：" + error;
             }
         }
+        channel_widget("confirm_save");
         ImGui::SameLine();
         if (ImGui::Button("取消")) ImGui::CloseCurrentPopup();
         if (!ui_message.empty()) ui_text::TextWrapped("%s", ui_message.c_str());
@@ -1086,8 +1192,10 @@ void draw_config_panel() {
                 }
             }
         }
+        channel_widget("confirm_delete");
         ImGui::SameLine();
         if (ImGui::Button("不删")) ImGui::CloseCurrentPopup();
+        channel_widget("cancel_delete");
         if (!ui_message.empty()) ui_text::TextWrapped("%s", ui_message.c_str());
         ImGui::EndPopup();
     }
@@ -1096,6 +1204,8 @@ void draw_config_panel() {
 void start_search(Controller& state, bool continuous) {
     if (match_session.active() || ui.match_start_pending) { ui_message = "请先停止大厅匹配。"; return; }
     if (!state.start(continuous, ui.config.search)) return;
+    channel_data().restart(ui.config.fetch_server_data);ui.channel_fetch_seen=ui.config.fetch_server_data;
+    ui.lobby_rows_initialized=false;
     selected_id = 0;
     ui.channel_steam_order=state.options().use_near;
     ui.search_name = ui.loaded_name;
@@ -1118,27 +1228,49 @@ void prepare_external_order_headers(bool external_order) {
         ImGui::TableSetColumnSortDirection(column,ImGuiSortDirection_None,false); break;
     }
 }
+void sort_channel_rows(const Controller& state) {
+    if(!ui.channel_sort_ip){sort_search_rows(ui.lobby_rows,state,ui.lobby_sort,ui.lobby_sort_descending,ui.channel_steam_order);return;}
+    const auto key=[](std::uint64_t id){auto* d=channel_data().data(id);return d && d->received && d->endpoint.valid()?(static_cast<std::uint64_t>(d->endpoint.ip)<<16)|d->endpoint.port:0;};
+    std::stable_sort(ui.lobby_rows.begin(),ui.lobby_rows.end(),[&](const auto& a,const auto& b){auto x=key(a.id),y=key(b.id);
+        if(!x || !y)return x!=y?x!=0:a.id<b.id;return x==y?a.id<b.id:ui.lobby_sort_descending?x>y:x<y;});
+}
 void refresh_lobby_rows(const Controller& state) {
-    if (ui.lobby_rows_initialized && ui.lobby_revision == state.catalog().revision() &&
-        same_search_options(ui.lobby_filter, ui.config.display) && ui.lobby_keyword == ui.config.keyword &&
-        ui.lobby_hide_invalid == ui.config.hide_invalid_counts) return;
-    if(!same_search_options(ui.lobby_filter,ui.config.display) || ui.lobby_keyword!=ui.config.keyword || ui.lobby_hide_invalid!=ui.config.hide_invalid_counts) ui.channel_page.reset();
-    ui.lobby_rows.clear();
-    ui.lobby_unknown_rows = 0;
-    for (const auto& entry : state.catalog().records()) {
-        if (matches_display(entry.second.lobby, ui.config.display, ui.config.hide_invalid_counts, ui.config.keyword)) {
-            auto row = make_lobby_list_row(entry.second.lobby);
-            if (row.campaign == "---" || row.state.find("---") != std::string::npos || row.difficulty.find("---") != std::string::npos ||
-                !row.players || !row.capacity || row.server_type == "---") ++ui.lobby_unknown_rows;
-            ui.lobby_rows.push_back(std::move(row));
-        }
+    ui.channel_rules.configure(ui.config.type_filters_enabled,ui.config.type_filters);
+    if(ui.channel_fetch_seen!=ui.config.fetch_server_data){channel_data().enable(ui.config.fetch_server_data);ui.channel_fetch_seen=ui.config.fetch_server_data;ui.lobby_rows_initialized=false;}
+    const bool local_changed=!same_search_options(ui.lobby_filter,ui.config.display) || ui.lobby_keyword!=ui.config.keyword || ui.lobby_hide_invalid!=ui.config.hide_invalid_counts;
+    const bool candidates_changed=!ui.lobby_rows_initialized || ui.lobby_revision!=state.catalog().revision() || local_changed;
+    if(!candidates_changed && ui.channel_data_seen==channel_data().revision() && ui.channel_rules_seen==ui.channel_rules.revision() && ui.channel_hidden_seen==ui.config.hide_without_server_data)return;
+    if(local_changed)ui.channel_page.reset();
+    ui.lobby_rows.clear();ui.lobby_unknown_rows=0;
+    if(candidates_changed){ui.channel_candidates.clear();for(const auto& item:state.catalog().records())
+        if(matches_display(item.second.lobby,ui.config.display,ui.config.hide_invalid_counts,ui.config.keyword))ui.channel_candidates.push_back(item.first);
+        channel_data().retain(state.catalog());channel_data().candidates(ui.channel_candidates);
+        for(auto it=ui.channel_verdicts.begin();it!=ui.channel_verdicts.end();)if(!state.catalog().records().count(it->first))it=ui.channel_verdicts.erase(it);else ++it;}
+    for(auto id:ui.channel_candidates){const auto found=state.catalog().records().find(id);if(found==state.catalog().records().end())continue;
+        const auto& lobby=found->second.lobby;const auto* d=channel_data().data(id);const bool received=d && d->received;
+        if(ui.config.hide_without_server_data && !received)continue;
+        auto& verdict=ui.channel_verdicts[id];const auto data_revision=d?d->revision:0;
+        if(verdict.observations!=found->second.observations || verdict.data!=data_revision || verdict.rules!=ui.channel_rules.revision()){
+            verdict.reason=ui.channel_rules.exclusion_reason(lobby,received?&d->fields:nullptr,received?d->endpoint.ip:0,received?d->endpoint.port:0);
+            verdict.accepted=verdict.reason.empty();
+            verdict.observations=found->second.observations;verdict.data=data_revision;verdict.rules=ui.channel_rules.revision();}
+        if(!verdict.accepted)continue;
+        auto row=make_lobby_list_row(lobby);
+        if(row.campaign=="---" || row.state.find("---")!=std::string::npos || row.difficulty.find("---")!=std::string::npos || !row.players || !row.capacity || row.server_type=="---")++ui.lobby_unknown_rows;
+        ui.lobby_rows.push_back(std::move(row));
     }
-    sort_search_rows(ui.lobby_rows,state,ui.lobby_sort,ui.lobby_sort_descending,ui.channel_steam_order);
-    ui.lobby_revision = state.catalog().revision();
-    ui.lobby_filter = ui.config.display;
-    ui.lobby_keyword = ui.config.keyword;
-    ui.lobby_hide_invalid = ui.config.hide_invalid_counts;
-    ui.lobby_rows_initialized = true;
+    sort_channel_rows(state);ui.lobby_revision=state.catalog().revision();ui.lobby_filter=ui.config.display;ui.lobby_keyword=ui.config.keyword;
+    ui.lobby_hide_invalid=ui.config.hide_invalid_counts;ui.lobby_rows_initialized=true;
+    ui.channel_data_seen=channel_data().revision();ui.channel_rules_seen=ui.channel_rules.revision();ui.channel_hidden_seen=ui.config.hide_without_server_data;
+}
+std::string channel_hidden_reason(const Controller& state,std::uint64_t id) {
+    if(!id || !state.catalog().records().count(id))return {};
+    if(std::find(ui.channel_candidates.begin(),ui.channel_candidates.end(),id)==ui.channel_candidates.end())
+        return "不符合本地显示筛选。";
+    const auto* data=channel_data().data(id);
+    if(ui.config.hide_without_server_data && (!data || !data->received))return "尚未取得有效服务器数据。";
+    const auto verdict=ui.channel_verdicts.find(id);
+    return verdict!=ui.channel_verdicts.end() && !verdict->second.accepted?verdict->second.reason:std::string{};
 }
 
 // --- 匹配页配置与状态显示 ---
@@ -1397,6 +1529,7 @@ void draw_match_status(const Controller& state) {
 // --- 匹配流程：搜索、候选、连接与质量观察 ---
 // MatchSession 决定状态转换；这里负责调用 Steam/游戏适配器和呈现人工选择。
 void start_matching(Controller& state) {
+    if(defer_native_entry([target=&state]{start_matching(*target);}))return;
     if (match_session.active()) return;
     if(channel_entry.busy()) { ui.match_message="请先结束大厅频道的入厅检查。"; return; }
     if (room().lobby() || ui.host_creating || ui.host_session || native_lobby_bridge.busy()) { ui.match_message = "请先离开创建的大厅。"; return; }
@@ -1648,6 +1781,7 @@ void connect_match_candidate(bool already_connecting = false) {
     ui.match_enter_generation = room().enter_generation();
     ui.match_ready_session=0; ui.match_ready_attempts=0; ui.match_ready_next=0;
     const auto url = lobby_join_url(match_session.lobby());
+    probe_route::native_entry(match_session.lobby());
     if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
         match_session.fail();
         match_session.disconnected(true);
@@ -1657,6 +1791,8 @@ void connect_match_candidate(bool already_connecting = false) {
 }
 
 bool open_lobby_link(std::uint64_t id) {
+    if(channel_data().busy())return false;
+    probe_route::native_entry(id);
 #ifdef LOBBYSCREENING_UI_FIXTURE
     using Join=bool (__cdecl*)(std::uint64_t);
     auto join=reinterpret_cast<Join>(GetProcAddress(GetModuleHandleW(nullptr),"ChannelFixtureJoin"));
@@ -1666,6 +1802,7 @@ bool open_lobby_link(std::uint64_t id) {
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32;
 }
 bool join_lobby_direct(std::uint64_t id) {
+    if(defer_native_entry([id]{join_lobby_direct(id);}))return true;
     if(!id || host_server_match.active() || match_session.active() || channel_entry.busy()) return false;
     if(!open_lobby_link(id)) {
         ui_message="无法打开 Steam 大厅链接。"; return false;
@@ -1679,11 +1816,16 @@ void invalidate_channel_commands() {
 }
 void end_channel_check(bool close) {
     invalidate_channel_commands(); channel_connection.reset();
-    ui.channel_entry_cleanup=false; ui.channel_action_message.clear();
+    ui.channel_entry_cleanup=false;ui.channel_pending_probe=false;compact_visible.store(false);
+    ui.channel_action_message.clear();
+    if(!ui.channel_failure.empty())ui_message=ui.channel_failure;
     if(close) set_overlay_visible(false);
     else { ui.matching_page=ui.server_group_page=false; set_overlay_visible(true); }
 }
 bool launch_channel_entry(std::uint64_t now) {
+    if(channel_data().busy()){ui.channel_pending_probe=true;return true;}
+    ui.channel_pending_probe=false;
+    ui.channel_baseline=game_connection.identity;
     channel_connection.arm(game_connection,now,channel_entry.lobby());
     ui.channel_enter_generation=room().enter_generation(); ui.channel_join_started=now;
     if(!open_lobby_link(channel_entry.lobby())) {
@@ -1697,9 +1839,12 @@ bool join_channel_lobby(std::uint64_t id) {
     if(!id || host_server_match.active() || match_session.active() || ui.host_creating || ui.host_closing) return false;
     if(!ui.config.verify_entry && !channel_entry.busy()) return join_lobby_direct(id);
     const auto now=GetTickCount64();
+    channel_data().stop();
     const bool previous=channel_entry.busy() || ui.channel_entry_launched;
     invalidate_channel_commands();
-    if(!channel_entry.start(id,app_settings.matching)) return false;
+    if(!channel_entry.start(id,app_settings.matching,true)) return false;
+    ui.channel_expected={};ui.channel_rejected.reset();ui.channel_failure.clear();
+    if(const auto* d=channel_data().data(id);d && d->received && d->endpoint.valid())ui.channel_expected=d->endpoint;
     controller().stop(); matching_controller().stop(); channel_connection.reset();
     ui.channel_entry_launched=false; ui.channel_entry_bypass=!ui.config.verify_entry;
     ui.channel_membership_seen=false; ui.channel_ready_session=0; ui.channel_action_message.clear();
@@ -1708,7 +1853,7 @@ bool join_channel_lobby(std::uint64_t id) {
     if(!room().listen(error)) { channel_entry.fail(error); end_channel_check(false); return false; }
     game_connection=game_connection_bridge.snapshot();
     ui.channel_entry_cleanup=previous || !game_session_closed(game_connection,now);
-    set_overlay_visible(true);
+    ui.compact_reset=true;set_overlay_visible(false);compact_visible.store(true);
     if(!ui.channel_entry_cleanup) return launch_channel_entry(now);
     ui.channel_action_message="先退出上次连接，再重新检查所选大厅。";
     return true;
@@ -1747,15 +1892,15 @@ void refresh_channel_presence(std::uint64_t now) {
     if(ui.channel_entry_cleanup || !ui.channel_entry_launched) return;
     game_connection=game_connection_bridge.snapshot();
     const bool busy=channel_entry.busy();
-    channel_entry.update(channel_entry_observation(now));
-    if(busy && !channel_entry.busy()) end_channel_check(false);
+    channel_entry.update(channel_entry_observation(now),now);
+    if(busy && !channel_entry.busy()) end_channel_check(channel_entry.phase()==EntryPhase::Complete);
 }
 void leave_channel_entry() {
     refresh_channel_presence(GetTickCount64());
     if(!channel_entry.can_leave() || ui.channel_entry_cleanup) return;
     invalidate_channel_commands(); channel_entry.leave();
     ui.channel_entry_cleanup=true; ui.channel_entry_bypass=false;
-    ui.channel_retry_after=0; ui.channel_action_message.clear(); set_overlay_visible(true);
+    ui.channel_retry_after=0; ui.channel_action_message.clear();
 }
 void skip_channel_entry() {
     refresh_channel_presence(GetTickCount64());
@@ -1765,6 +1910,11 @@ void skip_channel_entry() {
 void update_channel_entry(std::uint64_t now) {
     if(channel_entry.phase()==EntryPhase::Idle || channel_entry.phase()==EntryPhase::Cancelled) return;
     const auto old_phase=channel_entry.phase();
+    if(old_phase==EntryPhase::Complete)return;
+    if(ui.channel_pending_probe){
+        if(channel_data().busy())return;
+        launch_channel_entry(now);return;
+    }
     const bool closed=game_session_closed(game_connection,now);
     if(ui.channel_entry_cleanup) {
         if(old_phase==EntryPhase::Leaving) {
@@ -1785,10 +1935,27 @@ void update_channel_entry(std::uint64_t now) {
             request.session=game_connection.native_session; request.lobby=game_connection.identity.native_lobby;
             request.entry_generation=ui.channel_generation;
             native_lobby_bridge.request(request);
+        } else if(ui.channel_rejected) {
+            if(game_connection.fresh(now) && game_connection.identity.channel && !game_connection.identity.same_transport(*ui.channel_rejected)) {
+                channel_entry.fail(ui.channel_failure);end_channel_check(false);return;
+            }
+            game_connection_bridge.request_disconnect(*ui.channel_rejected);
         } else game_connection_bridge.request_disconnect_current();
         return;
     }
     if(!ui.channel_entry_launched) return;
+    // Compare independently of MatchConnectionTracker's endpoint acceptance.
+    // Otherwise a mismatched target would never reach the rejection branch.
+    if(ui.channel_expected.valid() && game_connection.fresh(now) && game_connection.native_fresh(now) &&
+       game_connection.sampled_ms>=ui.channel_join_started && game_connection.identity.native_lobby==channel_entry.lobby() &&
+       game_connection.identity.channel && !game_connection.identity.same_transport(ui.channel_baseline) &&
+       server_response_observed(game_connection,now) && game_connection.identity.server.valid() &&
+       !(game_connection.identity.server==ui.channel_expected)) {
+        ui.channel_failure="服务器地址与入厅前取得的数据不一致，已按异常请求退服。";
+        ui.channel_action_message=ui.channel_failure;ui.channel_rejected=game_connection.identity;
+        invalidate_channel_commands();channel_entry.leave();ui.channel_entry_cleanup=true;ui.channel_retry_after=0;
+        game_connection_bridge.request_disconnect(*ui.channel_rejected);return;
+    }
     if(room().enter_generation()!=ui.channel_enter_generation) {
         ui.channel_enter_generation=room().enter_generation();
         if(channel_entry.active() && room().last_entered_lobby()==channel_entry.lobby() && room().last_entered_result()!=1) {
@@ -1798,8 +1965,14 @@ void update_channel_entry(std::uint64_t now) {
     }
     const bool busy=channel_entry.busy();
     const auto observation=channel_entry_observation(now);
-    channel_entry.update(observation);
-    if(busy && !channel_entry.busy()) { end_channel_check(false); return; }
+    channel_entry.update(observation,now);
+    if(busy && !channel_entry.busy()) {
+        if(channel_entry.phase()==EntryPhase::Complete){
+            invalidate_channel_commands();channel_connection.reset();compact_visible.store(false);
+            ui.channel_entry_launched=false;ui.channel_entry_cleanup=false;
+        }else end_channel_check(false);
+        return;
+    }
     if(!channel_entry.active()) return;
     // Waiting lobbies need the same native readiness signal as member matching.
     if(observation.game.lobby_waiting && !game_connection.native_host &&
@@ -1814,6 +1987,7 @@ void update_channel_entry(std::uint64_t now) {
     }
 }
 void start_manual_join(const std::string& text) {
+    if(defer_native_entry([text]{start_manual_join(text);}))return;
     std::uint64_t id=0;
     ui.manual_join_error=true;
     if(!parse_lobby_id(text,id)) { ui.manual_join_message="大厅 ID 格式无效，请输入完整的数字 ID。"; return; }
@@ -1864,6 +2038,7 @@ void draw_manual_join() {
     }
 }
 bool join_server_direct(const GroupServer& server) {
+    if(defer_native_entry([server]{join_server_direct(server);}))return true;
     if(host_server_match.active() || match_session.active() || channel_entry.busy()) return false;
     const auto address=server.address(); const auto url=std::wstring(L"steam://connect/")+std::wstring(address.begin(),address.end());
     if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32) {
@@ -1908,7 +2083,7 @@ void finish_matching(Controller& state) {
 void update_matching(Controller& state) {
     const auto now = GetTickCount64();
     const bool foreground_work = visible.load() || match_session.active() || host_server_match.active() || channel_entry.busy() ||
-        ui.host_creating || ui.host_closing || native_lobby_bridge.busy();
+        ui.host_creating || ui.host_closing || native_lobby_bridge.busy() || channel_data().working() || static_cast<bool>(pending_native_entry);
     game_connection_bridge.poll(now, foreground_work ? 100 : 2000);
     game_connection = game_connection_bridge.snapshot();
     if (game_connection.fresh(now)) {
@@ -2202,6 +2377,7 @@ void reset_host_chapter(HostProfile& profile) {
 }
 
 bool create_hosted_lobby(Controller& state, HostProfile profile) {
+    if(defer_native_entry([target=&state,profile]{create_hosted_lobby(*target,profile);}))return true;
     if(channel_entry.busy()) { ui.match_message="请先结束大厅频道的入厅检查。"; return false; }
     if (room().lobby() || ui.host_creating || ui.host_closing || native_lobby_bridge.busy()) {
         ui.match_message = "请先离开当前大厅。"; return false;
@@ -3632,10 +3808,21 @@ void draw_sidebar(float scale) {
     ImGui::SameLine();
 }
 
+void draw_channel_status(Controller& state,bool compact=false);
+void draw_channel_entry_actions();
 void draw_compact_matching(Controller& state) {
 #ifdef LOBBYSCREENING_UI_FIXTURE
     fixture_footer_clipped=false;
 #endif
+    if(channel_entry.busy()){
+        ui.channel_compact.reserved_height=330;
+        ui.channel_compact.action_height=(ImGui::GetFrameHeightWithSpacing()*2)/current_scale;
+        ui_panel::BeginCompact("加入大厅###LobbyScreeningChannelEntry",ui.channel_compact,470*current_scale,current_scale,ui.compact_reset,app_settings.compact_placement);
+        ui.compact_reset=false;draw_channel_status(controller(),true);ui_panel::EndCompactBody(ui.channel_compact);draw_channel_entry_actions();
+        const auto p=ImGui::GetWindowPos(),sz=ImGui::GetWindowSize();
+        compact_left.store(static_cast<long>(p.x));compact_top.store(static_cast<long>(p.y));compact_right.store(static_cast<long>(p.x+sz.x));compact_bottom.store(static_cast<long>(p.y+sz.y));
+        ui_panel::EndCompact();return;
+    }
     const float compact_width=(std::min)(470*current_scale,ImGui::GetIO().DisplaySize.x-24*current_scale);
     const float action_width=compact_width-ImGui::GetStyle().WindowPadding.x*2;
     ui.compact_panel.action_height=(host_server_match.active()?host_actions_height(action_width,true):task_actions_height(match_action_labels(true),action_width))/current_scale;
@@ -3684,61 +3871,144 @@ void draw_channel_search(float scale) {
 }
 
 void draw_channel_local(float scale) {
-    static const char* states[] = {"", "lobby", "playing"};
-    static const char* difficulties[] = {"", "easy", "normal", "hard", "impossible"};
+    static const char* states[]={"","lobby","playing"};static const char* difficulties[]={"","easy","normal","hard","impossible"};
     ImGui::SeparatorText("本地显示筛选（即时生效）");
-    int campaign = static_cast<int>(ui.config.display.campaign_filter);
-    ImGui::SetNextItemWidth(145 * scale);
-    if (ImGui::Combo("战役", &campaign, "任意\0官方战役\0附加战役\0已安装的附加战役\0"))
-        ui.config.display.campaign_filter = static_cast<CampaignFilter>(campaign);
-    ImGui::SameLine();
-    combo_string("状态##display", ui.config.display.state, states, 3, "游戏与大厅\0仅大厅\0仅游戏\0", 125 * scale);
-    ImGui::SameLine();
-    combo_string("难度##display", ui.config.display.difficulty, difficulties, 5, "任意\0简单\0中等\0困难\0专家\0", 105 * scale);
-    ImGui::SetNextItemWidth(220 * scale); ui_text::InputTextWithHint("##keyword", "战役 / 作者 / 大厅 ID", &ui.config.keyword); ImGui::SameLine();
-    ImGui::Checkbox("隐藏声明人数超过容量", &ui.config.hide_invalid_counts);
-    same_line_if_fits("有效入厅"); ImGui::Checkbox("有效入厅",&ui.config.verify_entry);
-    if(ImGui::IsItemHovered()) ImGui::SetTooltip("加入后持续显示入厅、地图加载和网络质量；可手动离开或跳过检查。");
-    sync_profile_changes();
+    int campaign=static_cast<int>(ui.config.display.campaign_filter);
+    field_label("战役");ImGui::SetNextItemWidth(-1);
+    if(ImGui::Combo("##local_campaign",&campaign,"任意\0官方战役\0附加战役\0已安装的附加战役\0"))ui.config.display.campaign_filter=static_cast<CampaignFilter>(campaign);
+    if(ImGui::BeginTable("local_selectors",2,ImGuiTableFlags_SizingStretchSame)){
+        ImGui::TableNextColumn();field_combo("状态",ui.config.display.state,states,3,"游戏与大厅\0仅大厅\0仅游戏\0");
+        ImGui::TableNextColumn();field_combo("难度",ui.config.display.difficulty,difficulties,5,"任意\0简单\0中等\0困难\0专家\0");ImGui::EndTable();}
+    ImGui::Checkbox("隐藏声明人数超过容量",&ui.config.hide_invalid_counts);
+    channel_widget("hide_invalid");same_line_checkbox("隐藏无服务器大厅");
+    ImGui::Checkbox("隐藏无服务器大厅",&ui.config.hide_without_server_data);
+    channel_widget("hide_without_data");
+    ImGui::SeparatorText("附加功能");
+    ImGui::Checkbox("有效入厅",&ui.config.verify_entry);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("以小窗口确认入厅和地图加载；已有服务器地址时核对 IP 与端口，入图后 10 秒结束。");
+    channel_widget("verify_entry");same_line_checkbox("获取服务器数据");
+    ImGui::Checkbox("获取服务器数据",&ui.config.fetch_server_data);
+    channel_widget("fetch_enabled");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("对通过本地显示条件的大厅短暂入厅获取数据，随后自动离开；停止搜索不停止获取。");
+    (void)scale;
+}
+void draw_channel_types() {
+    ImGui::SeparatorText("类型筛选");
+    ImGui::Checkbox("启用类型筛选",&ui.config.type_filters_enabled);
+    channel_widget("type_enabled");ImGui::SameLine();
+    const float add_width=ImGui::CalcTextSize("添加").x+ImGui::GetStyle().FramePadding.x*2;
+    const float type_label=ImGui::CalcTextSize("类型").x+ImGui::GetStyle().ItemSpacing.x;
+    if(ImGui::GetContentRegionAvail().x<type_label+add_width+95*current_scale+ImGui::GetStyle().ItemSpacing.x)ImGui::NewLine();
+    ImGui::AlignTextToFramePadding();ImGui::TextUnformatted("类型");ImGui::SameLine();
+    ImGui::SetNextItemWidth((std::max)(70*current_scale,ImGui::GetContentRegionAvail().x-add_width-ImGui::GetStyle().ItemSpacing.x));
+    ImGui::Combo("##new_type",&ui.channel_add_type,"ip地址\0大厅元数据\0服务器加入数据\0");channel_widget("type_selector");ImGui::SameLine();
+    ImGui::BeginDisabled(ui.config.type_filters.size()>=128);
+    if(ImGui::Button("添加"))ui.config.type_filters.push_back({static_cast<FilterType>(ui.channel_add_type),true,{}});
+    channel_widget("type_add");ImGui::EndDisabled();ui.channel_rules.configure(ui.config.type_filters_enabled,ui.config.type_filters);
+    const char* names[]={"ip地址","大厅元数据","服务器加入数据"};
+    for(int type=0;type<3;++type){bool heading=false;
+        for(std::size_t i=0;i<ui.config.type_filters.size();){auto& r=ui.config.type_filters[i];if(static_cast<int>(r.type)!=type){++i;continue;}
+            if(!heading){ImGui::SeparatorText(names[type]);heading=true;}
+            ImGui::PushID(static_cast<int>(i));
+            const auto& compiled=ui.channel_rules.rules()[i];const bool invalid=!compiled.error.empty();
+            if(invalid)ImGui::PushStyleColor(ImGuiCol_Text,ui_theme::color("Error"));
+            ImGui::Checkbox("##use",&r.enabled);ImGui::SameLine();
+            const float reserved=ImGui::CalcTextSize(invalid?"无效 删除":"删除").x+ImGui::GetStyle().FramePadding.x*2+14;
+            ImGui::SetNextItemWidth((std::max)(45.f,ImGui::GetContentRegionAvail().x-reserved));
+            ui_text::InputTextWithHint("##condition",type==0?"IP 或 IP:端口":"Game.mode == \"coop\"",&r.text);
+            if(invalid && ImGui::IsItemHovered())ImGui::SetTooltip("%s",compiled.error.c_str());
+            if(invalid){ImGui::SameLine();ImGui::TextUnformatted("无效");if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",compiled.error.c_str());}
+            ImGui::SameLine();const bool remove=ImGui::Button("删除");
+            if(invalid)ImGui::PopStyleColor();ImGui::PopID();
+            if(remove){ui.config.type_filters.erase(ui.config.type_filters.begin()+i);ui.channel_rules.configure(ui.config.type_filters_enabled,ui.config.type_filters);}else ++i;
+        }
+    }
 }
 
+void draw_channel_fetch_spinner() {
+    const float height=primary_button_height(),radius=6*current_scale;
+    const auto start=ImGui::GetCursorScreenPos();
+    const ImVec2 center(start.x+radius+2*current_scale,start.y+height*.5f);
+    const float angle=static_cast<float>(ImGui::GetTime()*5);
+    auto* draw=ImGui::GetWindowDrawList();
+    draw->AddCircle(center,radius,ImGui::GetColorU32(ImGuiCol_TextDisabled),24,1.5f*current_scale);
+    draw->PathArcTo(center,radius,angle,angle+4.4f,24);
+    draw->PathStroke(ImGui::GetColorU32(ImGuiCol_Text),0,2*current_scale);
+    ImGui::Dummy(ImVec2((radius+2*current_scale)*2,height));channel_widget("fetch_spinner");
+}
 void draw_channel_list(Controller& state) {
+    const auto& style=ImGui::GetStyle();
+    const bool can_stop_fetch=channel_data().fetching() || (channel_data().armed() && (state.running() || state.waiting()));
+    const char* fetch_label=can_stop_fetch?"停止获取服务器":"获取服务器";
+    const float search_width=state.running()?task_button_width("停止搜索"):
+        task_button_width("搜索一轮")+task_button_width("持续搜索")+style.ItemSpacing.x;
+    const float fetch_width=task_button_width(fetch_label)+24*current_scale+style.ItemSpacing.x;
+    const float actions_width=search_width+task_button_width("清除结果")+style.ItemSpacing.x+
+        (ui.config.fetch_server_data?fetch_width+style.ItemSpacing.x:0);
+    const float available=ImGui::GetContentRegionAvail().x;
+    const bool inline_keyword=available>=actions_width+140*current_scale+style.ItemSpacing.x;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(12*current_scale,6*current_scale));
+    ImGui::SetNextItemWidth(inline_keyword?(std::min)(260*current_scale,available-actions_width-style.ItemSpacing.x):-1);
+    ui_text::InputTextWithHint("##keyword","战役 / 作者 / 大厅 ID",&ui.config.keyword);channel_widget("keyword");
+    ImGui::PopStyleVar();
+    if(inline_keyword)ImGui::SameLine();
     ImGui::BeginDisabled(match_session.active() || ui.match_start_pending);
     if (!state.running()) {
         ImGui::BeginDisabled(state.waiting());
         if (primary_button("搜索一轮")) start_search(state, false);
-        ImGui::SameLine();
+        channel_widget("search");
+        same_line_if_fits("持续搜索",true);
         if (primary_button("持续搜索")) start_search(state, true);
         ImGui::EndDisabled();
-    } else if (primary_button("停止搜索")) state.stop();
-    ImGui::SameLine();
-    if (primary_button("清除结果")) { state.clear_results(); selected_id = 0; ui_message = "当前列表已清除。"; }
+    } else {if(primary_button("停止搜索"))state.stop();channel_widget("stop_search");}
+    same_line_if_fits("清除结果",true);
+    if (primary_button("清除结果")) { channel_data().clear();state.clear_results(); selected_id = 0; ui_message = "当前列表已清除。"; }
     ImGui::EndDisabled();
+    if(ui.config.fetch_server_data){
+        const bool fetching=channel_data().fetching();
+        const float width=task_button_width(fetch_label)+(fetching?16*current_scale+style.ItemSpacing.x:0);
+        ImGui::SameLine();
+        if(ImGui::GetContentRegionAvail().x<width)ImGui::NewLine();
+        ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),ImGui::GetWindowContentRegionMax().x-width));
+        if(fetching){draw_channel_fetch_spinner();ImGui::SameLine();}
+        ImGui::BeginDisabled(!can_stop_fetch && ui.channel_candidates.empty());
+        if(primary_button(fetch_label)) {
+            if(can_stop_fetch)channel_data().stop();
+            else channel_data().resume(ui.channel_candidates);
+        }
+        channel_widget(can_stop_fetch?"stop_fetch":"resume_fetch");ImGui::EndDisabled();
+    }
     refresh_lobby_rows(state);
-    ImGui::SameLine();
     if (ImGui::GetContentRegionAvail().x < 320 * current_scale) ImGui::NewLine();
     ImGui::AlignTextToFramePadding();
     ui_text::TextWrapped("| 有效/数量 %zu/%zu | 未知 %zu | 搜索次数 %zu | 上限 %zu |",
                        ui.lobby_rows.size(), state.catalog().records().size(), ui.lobby_unknown_rows, state.batches(), state.saturated());
+    if(ui.config.fetch_server_data){same_line_if_fits("服务器 00000/00000");ui_text::Text("服务器 %zu/%zu |",channel_data().received(),channel_data().total());}
     auto& page=ui.channel_page; auto range=page.range(ui.lobby_rows.size(),app_settings.list_page_size);
     std::uint64_t activated=0;
-    if (ImGui::BeginTable("lobby_list", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable | (ui.channel_steam_order?ImGuiTableFlags_SortTristate:0),ImVec2(0,ui_list::TableHeight(range)))) {
+    if (ImGui::BeginTable("lobby_list", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable | (ui.channel_steam_order?ImGuiTableFlags_SortTristate:0),ImVec2(0,ui_list::TableHeight(range)))) {
         ui_list::ResetScroll(page);
-        ImGui::TableSetupColumn("大厅 ID", ui.channel_steam_order?ImGuiTableColumnFlags_None:ImGuiTableColumnFlags_DefaultSort);
-        ImGui::TableSetupColumn("地图");
-        ImGui::TableSetupColumn("状态");
-        ImGui::TableSetupColumn("模式/难度");
-        ImGui::TableSetupColumn("人数/上限");
-        ImGui::TableSetupColumn("服务器");
+        ImGui::TableSetupColumn("大厅 ID", ImGuiTableColumnFlags_WidthStretch | (ui.channel_steam_order?0:ImGuiTableColumnFlags_DefaultSort),.5f);
+        ImGui::TableSetupColumn("地图",ImGuiTableColumnFlags_WidthStretch,1);
+        ImGui::TableSetupColumn("状态",ImGuiTableColumnFlags_WidthStretch,1);
+        ImGui::TableSetupColumn("模式/难度",ImGuiTableColumnFlags_WidthStretch,.5f);
+        ImGui::TableSetupColumn("人数/上限",ImGuiTableColumnFlags_WidthStretch,.5f);
+        ImGui::TableSetupColumn("服务器",ImGuiTableColumnFlags_WidthStretch,1);
+        ImGui::TableSetupColumn("IP地址",ImGuiTableColumnFlags_WidthStretch,1.3f);
         prepare_external_order_headers(ui.channel_steam_order);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
+        channel_widget("lobby_headers");
+#ifdef LOBBYSCREENING_UI_FIXTURE
+        {auto* table=ImGui::GetCurrentTable();channel_widget_bounds["id_header"]={table->Columns[0].MinX,table->RowPosY1,table->Columns[0].WidthGiven,table->RowPosY2-table->RowPosY1};}
+#endif
         if (auto* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsDirty && specs->SpecsCount > 0) {
             const auto& spec = specs->Specs[0];
-            ui.lobby_sort = static_cast<LobbySortColumn>(spec.ColumnIndex);
+            ui.channel_sort_ip=spec.ColumnIndex==6;
+            if(!ui.channel_sort_ip)ui.lobby_sort = static_cast<LobbySortColumn>(spec.ColumnIndex);
             ui.lobby_sort_descending = spec.SortDirection == ImGuiSortDirection_Descending;
             ui.channel_steam_order=false;
-            sort_search_rows(ui.lobby_rows,state,ui.lobby_sort,ui.lobby_sort_descending,ui.channel_steam_order);
+            sort_channel_rows(state);
             page.reset(); range=page.range(ui.lobby_rows.size(),app_settings.list_page_size);
             specs->SpecsDirty = false;
         }
@@ -3750,14 +4020,25 @@ void draw_channel_list(Controller& state) {
             ImGui::TableNextRow(0,ImGui::GetFrameHeight());
             ImGui::TableSetColumnIndex(0);
             const auto action=ui_list::Row(ImGui::GetCursorScreenPos(),ImGui::GetFrameHeight(),selected_id==row.id,app_settings.double_click_join);
+#ifdef LOBBYSCREENING_UI_FIXTURE
+            if(index==0){const auto p=ImGui::GetCursorScreenPos();channel_widget_bounds["first_row"]={p.x,p.y,ImGui::GetCurrentTable()->Columns[0].WidthGiven,ImGui::GetFrameHeight()};}
+#endif
             if(action!=ui_list::RowAction::None) selected_id=row.id;
             if(action==ui_list::RowAction::Activate) activated=row.id;
-            ui_text::TextUnformatted(std::to_string(row.id).c_str());
+            const auto id_text=std::to_string(row.id);const auto text_start=ImGui::GetCursorScreenPos();
+            const float id_width=ImGui::GetContentRegionAvail().x;
+            ImGui::PushClipRect(text_start,ImVec2(text_start.x+id_width,text_start.y+ImGui::GetFrameHeight()),true);
+            ImGui::SetCursorScreenPos(ImVec2(text_start.x+id_width-ImGui::CalcTextSize(id_text.c_str()).x,text_start.y));
+            ui_text::TextUnformatted(id_text.c_str());ImGui::PopClipRect();
+            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",id_text.c_str());
             ImGui::TableSetColumnIndex(1); ui_text::TextUnformatted(row.campaign.c_str());
             ImGui::TableSetColumnIndex(2); ui_text::TextUnformatted(row.state.c_str());
             ImGui::TableSetColumnIndex(3); ui_text::TextUnformatted(row.difficulty.c_str());
             ImGui::TableSetColumnIndex(4); ui_text::Text("%s / %s", row.players_text.c_str(), row.capacity_text.c_str());
             ImGui::TableSetColumnIndex(5); ui_text::TextUnformatted(row.server_type.c_str());
+            ImGui::TableSetColumnIndex(6);const auto* d=channel_data().data(row.id);
+            const auto address=d && d->received && d->endpoint.valid()?ip_text(d->endpoint.ip)+":"+std::to_string(d->endpoint.port):"";
+            ui_text::TextUnformatted(address.c_str());
             ImGui::PopID();
         }
         ImGui::EndTable();
@@ -3770,45 +4051,79 @@ void draw_channel_details(Controller& state, float scale) {
     const auto found = state.catalog().records().find(selected_id);
     const bool selected = found != state.catalog().records().end();
     const float button_width=100*scale;
-    const auto start=ImGui::GetCursorScreenPos();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(12*scale,6*scale));
     ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("大厅详细信息"); ImGui::PopStyleVar();
-    ImGui::SameLine(); ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x+ImGui::GetWindowContentRegionMax().x-button_width,start.y));
+    const float gap=ImGui::GetStyle().ItemSpacing.x;
+    const float refresh_width=ImGui::CalcTextSize("刷新大厅").x+ImGui::GetStyle().FramePadding.x*2;
+    ImGui::SameLine();
+    if(ImGui::GetContentRegionAvail().x<refresh_width*2+button_width+gap*3)ImGui::NewLine();
+    ImGui::BeginDisabled(!selected || channel_data().refreshing_lobby());
+    if(ImGui::Button("刷新大厅")) {
+        std::string error;
+        ui_message=channel_data().refresh_lobby(selected_id,error)?"正在刷新所选大厅信息。":error;
+    }
+    channel_widget("refresh_lobby");ImGui::EndDisabled();
+    same_line_if_fits("刷新服务器");
+    ImGui::BeginDisabled(!selected || channel_data().refreshing_server(selected_id));
+    if(ImGui::Button("刷新服务器")) {
+        std::string error;
+        ui_message=channel_data().refresh_server(selected_id,probe_environment(),error)?"正在刷新所选大厅的服务器数据。":error;
+    }
+    channel_widget("refresh_server");ImGui::EndDisabled();
+    ImGui::SameLine();
+    if(ImGui::GetContentRegionAvail().x<button_width)ImGui::NewLine();
+    ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),ImGui::GetWindowContentRegionMax().x-button_width));
     ImGui::BeginDisabled(!selected || match_session.active());
     if(animated_button("加入游戏",button_width)) join_channel_lobby(selected_id);
+    channel_widget("join_game");
     ImGui::EndDisabled();
     ImGui::BeginChild("lobby_details_scroll", ImVec2(0, 0), false);
-    if (selected) draw_lobby(found->second);
+    if (selected) {
+        const auto hidden=channel_hidden_reason(state,selected_id);
+        if(!hidden.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text,ui_theme::color("Warning"));
+            ui_text::TextWrapped("已从列表隐藏，详情保留。%s",hidden.c_str());
+            ImGui::PopStyleColor();channel_widget("selected_hidden_reason");
+        }
+        draw_lobby(found->second,channel_data().data(selected_id));
+    }
     else ui_text::TextWrapped("选择大厅查看详情。");
     ImGui::EndChild();
 }
 
 std::string hotkey_name(const Hotkey& hotkey);
 
-void draw_channel_status(Controller& state) {
-    ImGui::SeparatorText("提示");
+void draw_channel_entry_actions() {
+    ImGui::BeginDisabled(!channel_entry.can_leave() || ui.channel_entry_cleanup);
+    if(ImGui::Button("离开大厅"))leave_channel_entry();ImGui::EndDisabled();
+    same_line_if_fits("不检查直接进");ImGui::BeginDisabled(!channel_entry.can_skip() || ui.channel_entry_cleanup);
+    if(ImGui::Button("不检查直接进"))skip_channel_entry();ImGui::EndDisabled();
+}
+void draw_channel_status(Controller& state,bool compact) {
+    ImGui::SeparatorText(compact?"入厅状态":"提示");
     const auto phase=channel_entry.phase();
-    const bool controls=phase!=EntryPhase::Idle;
-    if(controls) {
-        ImGui::BeginDisabled(!channel_entry.can_leave() || ui.channel_entry_cleanup);
-        if(ImGui::Button("离开大厅")) leave_channel_entry();
-        ImGui::EndDisabled();
-        same_line_if_fits("不检查直接进");
-        ImGui::BeginDisabled(!channel_entry.can_skip() || ui.channel_entry_cleanup);
-        if(ImGui::Button("不检查直接进")) skip_channel_entry();
-        ImGui::EndDisabled();
-        ImGui::Separator();
-    }
+    if(phase!=EntryPhase::Idle && !compact){draw_channel_entry_actions();ImGui::Separator();}
     // The two actions stay above this scroll region, including small windows.
     ImGui::BeginChild("channel_status_content",ImVec2(0,0),false);
     if(phase!=EntryPhase::Idle) {
+        if(compact){auto found=state.catalog().records().find(channel_entry.lobby());if(found!=state.catalog().records().end()){
+            const auto r=make_lobby_list_row(found->second.lobby);
+            ui_text::TextWrapped("%s · %s",r.campaign.c_str(),r.state.c_str());
+            ui_text::TextWrapped("%s · %s/%s 人",r.difficulty.c_str(),r.players_text.c_str(),r.capacity_text.c_str());
+            if(ui.channel_expected.valid())ui_text::TextWrapped("服务器 %s:%u",ip_text(ui.channel_expected.ip).c_str(),ui.channel_expected.port);
+        }}
         const auto accent=ui_theme::color(phase==EntryPhase::Failed?"Error":"Info");
         const char* title=phase==EntryPhase::Lobby?"1 / 3 · 确认入厅":phase==EntryPhase::Map?"2 / 3 · 等待地图":
             phase==EntryPhase::Quality?"3 / 3 · 网络质量":phase==EntryPhase::Failed?"检查未通过":
-            phase==EntryPhase::Leaving?"离开大厅":phase==EntryPhase::Skipped?"已跳过检查":"检查已结束";
+            phase==EntryPhase::Leaving?"离开大厅":phase==EntryPhase::Complete?"入厅完成":phase==EntryPhase::Skipped?"已跳过检查":"检查已结束";
         ui_text::TextColored(accent,"%s",title);
         ui_text::TextDisabled("大厅 ID：%llu",static_cast<unsigned long long>(channel_entry.lobby()));
         ui_text::TextWrapped("%s",channel_entry.message().c_str());
+        if(ui.channel_pending_probe)ui_text::TextWrapped("正在清理短暂入厅，随后进入所选大厅。");
+        if(phase==EntryPhase::Quality){const auto remaining=channel_entry.remaining_close_ms(GetTickCount64());
+            const auto label="还有 "+std::to_string((remaining+999)/1000)+" 秒关闭小窗口";
+            ImGui::ProgressBar(static_cast<float>(remaining)/10000.f,ImVec2(-1,0),label.c_str());}
+
         if(!ui.channel_action_message.empty()) ui_text::TextWrapped("%s",ui.channel_action_message.c_str());
         if(phase==EntryPhase::Quality && ImGui::BeginTable("entry_quality",3,ImGuiTableFlags_SizingStretchSame)) {
             const bool live=game_connection.fresh(GetTickCount64()) && !game_connection.background &&
@@ -3825,6 +4140,11 @@ void draw_channel_status(Controller& state) {
             ImGui::EndTable();
         }
         ImGui::Spacing(); ImGui::Separator();
+    }
+    if(compact){ImGui::EndChild();return;}
+    if(ui.config.fetch_server_data){
+        ui_text::TextWrapped("%s",channel_data().status().c_str());
+        ui_text::TextDisabled("已获取 %zu / %zu · 未返回 %zu",channel_data().received(),channel_data().total(),channel_data().failed());
     }
     if(ImGui::BeginTable("channel_hint_facts",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_NoSavedSettings)) {
         ImGui::TableSetupColumn("项目",ImGuiTableColumnFlags_WidthFixed,ImGui::CalcTextSize("搜索").x+6*current_scale);
@@ -3865,49 +4185,34 @@ void draw_channel_status(Controller& state) {
 }
 
 void draw_channel(Controller& state, float scale) {
-    if (selected_id) {
-        const auto selected = state.catalog().records().find(selected_id);
-        if (selected == state.catalog().records().end() ||
-            !matches_display(selected->second.lobby, ui.config.display, ui.config.hide_invalid_counts, ui.config.keyword)) selected_id = 0;
-    }
-    if (ImGui::BeginTable("channel_layout", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
-        ImGui::TableSetupColumn("大厅", ImGuiTableColumnFlags_WidthStretch, 0.7f);
-        ImGui::TableSetupColumn("筛选与提示", ImGuiTableColumnFlags_WidthStretch, 0.3f);
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        ImGui::BeginChild("channel_left", ImVec2(0, 0), false);
-        const float height = ImGui::GetContentRegionAvail().y;
-        ImGui::BeginChild("channel_local", ImVec2(0, (std::min)(95.0f * scale, height * 0.25f)), true, ImGuiWindowFlags_HorizontalScrollbar);
-        draw_channel_local(scale);
-        ImGui::EndChild();
-        const float list_span=(std::max)(1.f,ImGui::GetContentRegionAvail().y-6*scale-ImGui::GetStyle().ItemSpacing.y*2);
-        ImGui::BeginChild("lobbies", ImVec2(0,list_span*app_settings.channel_list_ratio), true,
-                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        draw_channel_list(state);
-        ImGui::EndChild();
-        room_ratio_splitter("##channel_list_split",app_settings.channel_list_ratio,list_span,false);
-        ImGui::BeginChild("details", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        draw_channel_details(state, scale);
-        ImGui::EndChild();
-        ImGui::EndChild();
-        ImGui::TableSetColumnIndex(1);
-        ImGui::BeginChild("channel_right", ImVec2(0, 0), false);
-        auto heights=pane_heights(app_settings.channel_panes,ImGui::GetContentRegionAvail().y-12*scale-ImGui::GetStyle().ItemSpacing.y*5);
-        ImGui::BeginChild("search_settings", ImVec2(0, heights[0]), true, ImGuiWindowFlags_HorizontalScrollbar);
-        draw_channel_search(scale);
-        ImGui::EndChild();
-        sync_profile_changes();
-        pane_splitter("##channel_split_0",heights,app_settings.channel_panes,0);
-        ImGui::BeginChild("config_panel", ImVec2(0, heights[1]), true);
-        draw_config_panel();
-        ImGui::EndChild();
-        pane_splitter("##channel_split_1",heights,app_settings.channel_panes,1);
-        ImGui::BeginChild("status_panel", ImVec2(0, heights[2]), true,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
-        draw_channel_status(state);
-        ImGui::EndChild();
-        ImGui::EndChild();
-        ImGui::EndTable();
-    }
+    refresh_lobby_rows(state);
+    // Filtering removes rows, not the inspected record. Keep its details and
+    // explain the exclusion so successful acquisition never looks like deletion.
+    if(selected_id && !state.catalog().records().count(selected_id))selected_id=0;
+    if(!ImGui::BeginTable("channel_layout",2,ImGuiTableFlags_Resizable|ImGuiTableFlags_BordersInnerV))return;
+    ImGui::TableSetupColumn("大厅",ImGuiTableColumnFlags_WidthStretch,.7f);ImGui::TableSetupColumn("筛选",ImGuiTableColumnFlags_WidthStretch,.3f);
+    ImGui::TableNextRow();ImGui::TableSetColumnIndex(0);
+    ImGui::BeginChild("channel_left",ImVec2(0,0),false);
+    const float span=(std::max)(1.f,ImGui::GetContentRegionAvail().y-6*scale-ImGui::GetStyle().ItemSpacing.y*2);
+    ImGui::BeginChild("lobbies",ImVec2(0,span*app_settings.channel_list_ratio),true,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    draw_channel_list(state);ImGui::EndChild();
+    room_ratio_splitter("##channel_list_split",app_settings.channel_list_ratio,span,false);
+    ImGui::BeginChild("channel_bottom",ImVec2(0,0),false,ImGuiWindowFlags_NoScrollbar);
+    const float width=(std::max)(1.f,ImGui::GetContentRegionAvail().x-6*scale-ImGui::GetStyle().ItemSpacing.x*2);
+    ImGui::BeginChild("details",ImVec2(width*app_settings.channel_details_ratio,0),true,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    draw_channel_details(state,scale);ImGui::EndChild();ImGui::SameLine(0,0);
+    room_ratio_splitter("##channel_details_split",app_settings.channel_details_ratio,width,true);ImGui::SameLine(0,0);
+    ImGui::BeginChild("status_panel",ImVec2(0,0),true,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    draw_channel_status(state);ImGui::EndChild();ImGui::EndChild();ImGui::EndChild();
+    ImGui::TableSetColumnIndex(1);ImGui::BeginChild("channel_right",ImVec2(0,0),false);
+    auto heights=pane_heights(app_settings.channel_panes,ImGui::GetContentRegionAvail().y-12*scale-ImGui::GetStyle().ItemSpacing.y*5);
+    ImGui::BeginChild("search_settings",ImVec2(0,heights[0]),true);
+    ImGui::SeparatorText("基础大厅功能");draw_channel_search(scale);draw_channel_local(scale);ImGui::EndChild();
+    pane_splitter("##channel_split_0",heights,app_settings.channel_panes,0);
+    ImGui::BeginChild("type_panel",ImVec2(0,heights[1]),true);draw_channel_types();ImGui::EndChild();
+    pane_splitter("##channel_split_1",heights,app_settings.channel_panes,1);
+    ImGui::BeginChild("config_panel",ImVec2(0,heights[2]),true);draw_config_panel();ImGui::EndChild();sync_profile_changes();
+    ImGui::EndChild();ImGui::EndTable();
 }
 
 // --- 设置弹窗与主窗口布局 ---
@@ -4215,11 +4520,25 @@ HRESULT STDMETHODCALLTYPE hook_present(IDirect3DDevice9* device, const RECT* sou
         }
         static std::uint64_t next_work = 0;
         const bool active = match_session.active() || host_server_match.active() || channel_entry.busy() || ui.host_creating || ui.host_closing || native_lobby_bridge.busy();
-        const bool querying=controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || server_groups().busy() || server_groups().clear_pending();
+        const bool querying=controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || channel_data().working() || static_cast<bool>(pending_native_entry) || server_groups().busy() || server_groups().clear_pending();
         const std::uint64_t work_interval=active?50:visible.load() || querying?100:2000;
         if(next_work>now+work_interval) next_work=now;
         if (visible.load() || now >= next_work) {
             controller().tick(); matching_controller().tick();
+            refresh_lobby_rows(controller());channel_data().tick(probe_environment());
+            if(auto refreshed=channel_data().take_lobby_refresh()) {
+                if(refreshed->lobby && controller().update_lobby(std::move(*refreshed->lobby))) {
+                    ui.channel_verdicts.erase(refreshed->id);ui.lobby_rows_initialized=false;
+                    ui_message="大厅信息已刷新。";
+                }else if(controller().catalog().records().count(refreshed->id))ui_message="刷新大厅失败："+refreshed->message;
+            }
+            if(auto refreshed=channel_data().take_server_refresh()) {
+                refresh_lobby_rows(controller());
+                ui_message=refreshed->message;
+                const auto hidden=channel_hidden_reason(controller(),refreshed->id);
+                if(refreshed->success && !hidden.empty())ui_message+=" "+hidden+"；已从列表隐藏，详情保留。";
+            }
+            if(pending_native_entry && !channel_data().busy()){auto action=std::move(pending_native_entry);pending_native_entry={};action();}
             server_groups().tick(); update_matching(matching_controller()); update_host_server_match(now); update_channel_entry(now);
             if(ui.task_menu_retries) {
                 if(!visible.load() && !compact_visible.load()) ui.task_menu_retries=0;
@@ -4232,9 +4551,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDirect3DDevice9* device, const RECT* sou
                 ui.host_window_closed=true; ui.host_success_pending=false;
                 if(ui.host_match_profile.auto_close) close_all_plugin_windows();
             }
-            if (!match_session.active() && !host_server_match.active() && !ui.match_start_pending) compact_visible.store(false);
+            if (!match_session.active() && !host_server_match.active() && !ui.match_start_pending && !channel_entry.busy()) compact_visible.store(false);
             if(auto storage_error=take_storage_error()) { ui_message=*storage_error; ui.match_message=*storage_error; ui.settings_message=*storage_error; }
-            const bool still_querying=controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || server_groups().busy() || server_groups().clear_pending();
+            const bool still_querying=controller().running() || controller().waiting() || matching_controller().running() || matching_controller().waiting() || channel_data().working() || static_cast<bool>(pending_native_entry) || server_groups().busy() || server_groups().clear_pending();
             next_work = now + (active ? 50 : visible.load() || still_querying ? 100 : 2000);
         }
         if (visible.load() || compact_visible.load()) {
@@ -4388,6 +4707,26 @@ extern "C" __declspec(dllexport) void __cdecl ChannelFixtureControl(int operatio
     else if(operation==5) { ui.config.verify_entry=false; join_channel_lobby(lobby); }
     else if(operation==6) { app_settings.matching.connect_seconds=20; app_settings.matching.loading_seconds=30; app_settings.matching.quality_seconds=10; }
     else if(operation==7) { app_settings.channel_panes={1,1,1}; }
+    else if(operation==10){
+        channel_data().set_profile_reader(+[](L4d2JoinProfile& p,std::string& e){p={2243,0,"00000000"};e.clear();return true;});
+        ui.config={};ui.config.fetch_server_data=true;ui.config.hide_without_server_data=true;
+        ui.config.type_filters_enabled=true;ui.config.type_filters={{FilterType::Metadata,true,"Game.mode == \"versus\""}};
+        start_search(controller(),false);
+    }
+    else if(operation==11)controller().stop();
+    else if(operation==12)channel_data().stop();
+    else if(operation==13){ui.config.type_filters.clear();ui.lobby_rows_initialized=false;}
+    else if(operation==14){ui.config.type_filters={{FilterType::Ip,true,"198.51.100.8:27015"}};}
+    else if(operation==15){ui.config.type_filters={{FilterType::JoinData,true,"contains(Settings.Server.adronline,\"27015\")"}};}
+    else if(operation==16){ui.maximized=false;ui.geometry={0,0,918,612,false};ui.apply_geometry=true;}
+    else if(operation==17){ui.maximized=true;ui.apply_geometry=true;}
+    else if(operation==18){ui.config.type_filters.push_back({FilterType::Metadata,true,"invalid ="});}
+    else if(operation==19){
+        ui.config.verify_entry=ui.config.hide_invalid_counts=true;ui.config.keyword="fixture";
+        ui.config.search.mode="versus";ui.config.search.use_near=true;ui.config.search.near_key="Members:numPlayers";
+        ui.config.search.string_filters={{true,"Game:mode","versus",0}};
+        ui.channel_add_type=2;
+    }
 }
 extern "C" __declspec(dllexport) std::uint64_t __cdecl ChannelFixtureInspect(int field) {
     if(field==0) return static_cast<unsigned>(channel_entry.phase());
@@ -4398,7 +4737,37 @@ extern "C" __declspec(dllexport) std::uint64_t __cdecl ChannelFixtureInspect(int
     if(field==5) return ui.help.open;
     if(field==6) return ui.help.selected+1;
     if(field==7) return (channel_entry.can_leave()?1u:0u)|(channel_entry.can_skip()?2u:0u);
+    if(field==8)return compact_visible.load();
+    if(field==9)return channel_entry.remaining_close_ms(GetTickCount64());
+    if(field==10)return channel_data().received();
+    if(field==11)return channel_data().total();
+    if(field==12)return channel_data().busy();
+    if(field==13)return ui.lobby_rows.size();
+    if(field==14)return ui.channel_candidates.size();
+    if(field==15)return ui.channel_expected.ip;
+    if(field==16)return ui.channel_expected.port;
+    if(field==17)return selected_id;
+    if(field==18)return channel_data().armed();
+    if(field==19)return ui.channel_add_type;
+    if(field==20){const auto* data=channel_data().data(selected_id);return data?data->members.size():0;}
+    if(field==21){const auto* data=channel_data().data(selected_id);return data && data->players?*data->players:~0ULL;}
+    if(field==22)return channel_data().fetching() || (channel_data().armed() && (controller().running() || controller().waiting()));
+    if(field==23)return channel_data().refreshing_lobby();
+    if(field==24){const auto* data=channel_data().data(selected_id);return data?data->revision:0;}
+    if(field==25){const auto found=controller().catalog().records().find(selected_id);return found==controller().catalog().records().end()?0:found->second.observations;}
+    if(field==26){const auto* data=channel_data().data(selected_id);return data && !data->refresh_error.empty();}
+    if(field==27)return !channel_hidden_reason(controller(),selected_id).empty();
+    if(field==28)return ui_message.find("命中 IP 排除规则")!=std::string::npos;
     return 0;
+}
+extern "C" __declspec(dllexport) float __cdecl ChannelFixtureRect(const char* name,int field) {
+    const auto found=channel_widget_bounds.find(name?name:"");if(found==channel_widget_bounds.end())return 0;
+    const auto r=found->second;return field==0?r.x:field==1?r.y:field==2?r.z:r.w;
+}
+extern "C" __declspec(dllexport) void __cdecl ChannelFixtureReveal(const char* name) {
+    auto it=channel_widget_owners.find(name?name:"");if(it==channel_widget_owners.end())return;
+    const auto r=channel_widget_bounds.at(name);auto* owner=it->second;
+    ImGui::SetScrollFromPosY(owner,r.y-owner->Pos.y+owner->Scroll.y,.5f);
 }
 extern "C" __declspec(dllexport) std::uint64_t __cdecl ServerBrowserFixtureInspect(int field) {
     const auto& view=ui.server_views[static_cast<unsigned>(browser_source())];

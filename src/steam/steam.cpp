@@ -294,6 +294,10 @@ bool Controller::lobby_server(std::uint64_t lobby, std::uint32_t& ip, std::uint1
     return ip && port;
 }
 
+bool Controller::update_lobby(Lobby lobby) {
+    lobby.install_state=determine_install_state(lobby);
+    return catalog_.refresh(std::move(lobby),now_timestamp());
+}
 Lobby Controller::read_lobby(int index) {
     Lobby lobby;
     lobby.id = steam_.get_lobby(matchmaking_, index);
