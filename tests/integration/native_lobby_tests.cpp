@@ -9,10 +9,12 @@ extern NativeLobbyBridge bridge;
 int executions = 0;
 DWORD executor_thread = 0;
 bool early_failure = false;
+bool cancel_in_executor = false;
 NativeLobbyResult execute(const NativeLobbyRequest& request) {
     ++executions;
     executor_thread = GetCurrentThreadId();
     assert(bridge.busy()); // A render-side read must remain possible inside the engine operation.
+    if(cancel_in_executor)bridge.cancel();
     NativeLobbyResult result;
     result.action = request.action;
     if(early_failure) { result.failure=NativeFailure::Unavailable; result.error="fixture early failure"; return result; }
@@ -127,6 +129,15 @@ int main() {
     const auto late_entry=bridge.take_result(); assert(late_entry && late_entry->entry_generation==11 && late_entry->entry_generation!=12);
     // The controller can identify an already-executed late command without ever
     // using it to start a new task; non-task commands still use generation zero.
+    const auto before_cancel=executions;
+    NativeLobbyRequest untagged;
+    assert(bridge.request(untagged));bridge.cancel();pump();
+    assert(executions==before_cancel && !bridge.busy() && !bridge.take_result());
+    cancel_in_executor=true;
+    assert(bridge.request(untagged));pump();
+    assert(executions==before_cancel+1 && !bridge.busy() && !bridge.take_result());
+    cancel_in_executor=false;
+    assert(bridge.request(untagged));pump();assert(bridge.take_result());
     DestroyWindow(window);
     std::cout << "Native gameplay update envelope, field preservation, version gate and window-thread queue passed\n";
 }

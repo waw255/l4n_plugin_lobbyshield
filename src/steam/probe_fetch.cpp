@@ -67,7 +67,7 @@ void ProbeController::finish_fetch_item(ProbeFetchPhase phase, const std::string
         result.reply_ms = ended >= handshake_started_ ? ended - handshake_started_ : 0;
         ++fetch_.received;
         if (phase == ProbeFetchPhase::Rejected) ++fetch_.rejected;
-    } else if (phase != ProbeFetchPhase::Cancelled) ++fetch_.failed;
+    } else if (phase != ProbeFetchPhase::Cancelled && phase != ProbeFetchPhase::RateLimited) ++fetch_.failed;
     result.snapshot = record(fetch_.current);
     result.snapshot.session.pending = false;
     ++fetch_.finished; fetch_item_finished_ = true;

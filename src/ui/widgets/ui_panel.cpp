@@ -13,7 +13,7 @@ ImVec2 CompactPosition(ImVec2 display,ImVec2 size,float margin,const CompactPlac
     position.x=(std::clamp)(position.x,margin,right); position.y=(std::clamp)(position.y,margin,bottom);
     return position;
 }
-void BeginCompact(const char* title, CompactState& state, float width, float scale, bool reset,const CompactPlacement& placement) {
+void BeginCompact(const char* title, CompactState& state, float width, float scale, bool reset,const CompactPlacement& placement,bool* open) {
     const auto display=ImGui::GetIO().DisplaySize;
     const auto& style=ImGui::GetStyle();
     const float margin=(std::min)(12*scale,(std::min)(display.x,display.y)*.02f);
@@ -32,7 +32,7 @@ void BeginCompact(const char* title, CompactState& state, float width, float sca
     // entire upcoming size here, so a longer candidate cannot hide its buttons.
     ImGui::SetNextWindowPos(position);
     ImGui::SetNextWindowSize(size);
-    ImGui::Begin(title,nullptr,ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar);
+    ImGui::Begin(title,open,ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar);
     ImGui::BeginChild("compact_body",ImVec2(0,-actions),false);
 }
 void EndCompactBody(CompactState& state) {

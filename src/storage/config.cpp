@@ -141,6 +141,10 @@ namespace {
 bool valid_app_settings(const AppSettings& settings) {
     const auto valid_panes=[](const std::array<float,3>& panes) { return std::all_of(panes.begin(),panes.end(),[](float v) { return std::isfinite(v) && v>0 && v<=10000; }); };
     return valid_hotkey(settings.hotkey) && settings.list_page_size>=1 && settings.list_page_size<=10000 && valid_match_settings(settings.matching) &&
+        (!settings.background_compact || settings.background_running) &&
+        settings.debug_log_lines>=100 && settings.debug_log_lines<=10000 &&
+        settings.server_rate_limit_threshold>=1 && settings.server_rate_limit_threshold<=10000 &&
+        settings.server_fetch_attempts>=1 && settings.server_fetch_attempts<=10000 &&
         settings.host_quality_seconds>=1 && settings.host_quality_seconds<=300 && valid_time_zone(settings.timezone_offset_minutes) &&
         std::isfinite(settings.room_width_ratio) && settings.room_width_ratio>=.15f && settings.room_width_ratio<=.85f &&
         std::isfinite(settings.room_players_ratio) && settings.room_players_ratio>=.15f && settings.room_players_ratio<=.85f &&

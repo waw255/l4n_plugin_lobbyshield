@@ -11,6 +11,7 @@ void TextDisabled(const char* format, ...);
 void TextColored(const ImVec4& color, const char* format, ...);
 void TextUnformatted(const char* text, const char* end = nullptr);
 bool InputText(const char* label, std::string* value, ImGuiInputTextFlags flags = 0);
+bool InputTextMultiline(const char* label, std::string* value, ImVec2 size, ImGuiInputTextFlags flags = 0);
 bool InputTextWithHint(const char* label, const char* hint, std::string* value, ImGuiInputTextFlags flags = 0);
 bool InputInt(const char* label, int* value, int step = 0, int step_fast = 0, ImGuiInputTextFlags flags = 0);
 }

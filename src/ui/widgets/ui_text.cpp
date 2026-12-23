@@ -151,6 +151,14 @@ bool InputTextWithHint(const char* label, const char* hint, std::string* value, 
     return changed || (pasted && !(flags & ImGuiInputTextFlags_EnterReturnsTrue));
 }
 bool InputText(const char* label, std::string* value, ImGuiInputTextFlags flags) { return InputTextWithHint(label,nullptr,value,flags); }
+bool InputTextMultiline(const char* label,std::string* value,ImVec2 size,ImGuiInputTextFlags flags) {
+    const auto id=ImGui::GetID(label);
+    const bool changed=ImGui::InputTextMultiline(label,value,size,flags);
+    auto padding=ImGui::GetStyle().FramePadding;
+    for(const auto* body:ImGui::GetCurrentContext()->Windows)
+        if(body->ChildId==id && body->ParentWindow==ImGui::GetCurrentWindow()){padding.y-=body->Scroll.y;break;}
+    return context_menu(id,*value,*value,flags&ImGuiInputTextFlags_ReadOnly?nullptr:value,padding) || changed;
+}
 bool InputInt(const char* label, int* value, int step, int step_fast, ImGuiInputTextFlags flags) {
     const auto id=ImGui::GetID(label);
     if(clipboard.focus==id) { ImGui::SetKeyboardFocusHere(); clipboard.focus=0; }

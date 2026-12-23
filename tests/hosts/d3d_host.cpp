@@ -3,6 +3,7 @@
 #include "core/entry_check.h"
 #include "../fixtures/l4d2_packets.h"
 #include "storage/config.h"
+#include "ui/theme/theme.h"
 #include "server/server_group.h"
 #include "game/native_lobby.h"
 #include <algorithm>
@@ -21,6 +22,7 @@
 
 int forwarded_mouse_down = 0;
 int forwarded_mouse_up = 0;
+int fixture_restores = 0;
 
 namespace {
 lobbyscreening::GameConnectionSnapshot fixture_game;
@@ -58,6 +60,7 @@ extern "C" __declspec(dllexport) bool __cdecl HostingFixtureDisconnect() {
 extern "C" __declspec(dllexport) void __cdecl HostingFixtureExecute(const lobbyscreening::NativeLobbyRequest* request,lobbyscreening::NativeLobbyResult* result) {
     using namespace lobbyscreening;
     result->action=request->action;
+    if(request->action==NativeLobbyAction::RestoreServer)++fixture_restores;
     if(request->action==NativeLobbyAction::Create) {
         ++fixture_creates;
         if(fixture_create_failures>0) { --fixture_create_failures; result->error="fixture lobby creation failed"; return; }
@@ -148,6 +151,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool recovery_test = argc == 6 && std::wstring(argv[4]) == L"--hosting-recovery-check";
     const bool search_schedule_test = argc == 6 && std::wstring(argv[4]) == L"--search-scheduling-check";
     const bool channel_pipeline_test = argc==6 && std::wstring(argv[4])==L"--channel-pipeline-check";
+    const bool background_test = argc==6 && std::wstring(argv[4])==L"--background-check";
     const bool channel_entry_test = argc == 6 && std::wstring(argv[4]) == L"--channel-entry-check";
     const bool hosting_test = recovery_test || (argc == 6 && std::wstring(argv[4]) == L"--hosting-check");
     const bool history_test = argc == 6 && std::wstring(argv[4]) == L"--server-history-check";
@@ -212,6 +216,11 @@ int wmain(int argc, wchar_t** argv) {
         custom.hotkey = {VK_F8, true, false, false};
         custom.show_debug = true;
         if (!lobbyscreening::save_app_settings(local_directory / L"settings.json", custom)) return 90;
+    }
+    if(background_test) {
+        lobbyscreening::ThemeConfig theme;theme.colors["WindowBg"]={.1f,.1f,.1f,.35f};
+        std::string error;
+        if(!lobbyscreening::save_theme(local_directory/L"theme.json",theme,error))return 540;
     }
     if(group_test || hosting_test) {
         lobbyscreening::AppSettings paged; paged.list_page_size=3;
@@ -348,6 +357,80 @@ int wmain(int argc, wchar_t** argv) {
     pump();
     if (dispatches() != 1 || !arguments_valid() || dispatch_thread() != GetCurrentThreadId()) return fail_view(31);
     if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr))) return fail_view(32);
+    if(background_test) {
+        using namespace lobbyscreening;
+        const auto steam=LoadLibraryW(argv[5]);if(!steam)return fail_view(540);
+        const auto control=reinterpret_cast<void(__cdecl*)(int,std::uint64_t)>(GetProcAddress(module,"ChannelFixtureControl"));
+        const auto inspect=reinterpret_cast<std::uint64_t(__cdecl*)(int)>(GetProcAddress(module,"ChannelFixtureInspect"));
+        const auto rect=reinterpret_cast<float(__cdecl*)(const char*,int)>(GetProcAddress(module,"ChannelFixtureRect"));
+        const auto reveal=reinterpret_cast<void(__cdecl*)(const char*)>(GetProcAddress(module,"ChannelFixtureReveal"));
+        const auto host_control=reinterpret_cast<void(__cdecl*)(int)>(GetProcAddress(module,"HostingFixtureControl"));
+        const auto steam_pump=reinterpret_cast<void(__cdecl*)()>(GetProcAddress(steam,"FakeSteamPump"));
+        const auto owner=reinterpret_cast<void(__cdecl*)(bool)>(GetProcAddress(steam,"FakeSteamOtherOwner"));
+        const auto scenario=reinterpret_cast<void(__cdecl*)(int)>(GetProcAddress(steam,"FakeSteamSetScenario"));
+        const auto reply=reinterpret_cast<void(__cdecl*)(int)>(GetProcAddress(steam,"FakeSteamLabAutoReply"));
+        const auto joins=reinterpret_cast<int(__cdecl*)()>(GetProcAddress(steam,"FakeSteamJoinCalls"));
+        const auto joined=reinterpret_cast<std::uint64_t(__cdecl*)()>(GetProcAddress(steam,"FakeSteamLabJoinedLobby"));
+        fixture_room=reinterpret_cast<void(__cdecl*)(bool,bool)>(GetProcAddress(steam,"FakeSteamNativeRoom"));
+        if(!control||!inspect||!rect||!reveal||!host_control||!steam_pump||!owner||!scenario||!reply||!joins||!joined||!fixture_room)return fail_view(541);
+        const auto frames=[&](int count){for(int i=0;i<count;++i){pump();steam_pump();if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr)))return false;Sleep(15);}return true;};
+        const auto until=[&](auto ready,int count=180){for(int i=0;i<count;++i){if(!frames(1))return false;if(ready())return true;}return false;};
+        const auto at=[&](const char* name){reveal(name);return frames(3)&&click(static_cast<int>(rect(name,0)+rect(name,2)/2),static_cast<int>(rect(name,1)+rect(name,3)/2));};
+        const auto close_window=[&](const char* name){return click(static_cast<int>(rect(name,0)+rect(name,2)-10),static_cast<int>(rect(name,1)+10));};
+        HostingFixtureDisconnect();owner(true);scenario(1);reply(0);
+        if(inspect(42)||inspect(43))return fail_view(542);
+        control(10,0);if(!until([&]{return inspect(12)!=0;}))return fail_view(543);
+        host_control(31);if(!frames(1)||!inspect(52))return fail_view(543);
+        const auto before_close=joins();
+        if(!close_window("main_window")||!frames(170)||inspect(3)||inspect(8)||inspect(18)||inspect(22)||inspect(45)||inspect(52)||joined()||joins()!=before_close)return fail_view(544);
+        const auto stopped_samples=fixture_samples;
+        if(!frames(12)||fixture_samples!=stopped_samples||!toggle()||!frames(8)||joins()!=before_close)return fail_view(545);
+        // Real settings controls enforce the parent/child relationship and save.
+        control(24,0);if(!frames(3)||!at("background_compact")||inspect(43))return fail_view(546);
+        if(!at("background_running")||!at("background_compact")||!at("settings_close")||!frames(3))return fail_view(547);
+        AppSettings settings;
+        if(!checkpoint_load_app_settings(local_directory/L"settings.json",settings)||!settings.background_running||!settings.background_compact)return fail_view(548);
+        control(26,0);control(20,0);
+        if(!until([&]{return inspect(12)!=0;})||!toggle()||!frames(8)||!inspect(44)||!inspect(18)||inspect(3)||inspect(8))return fail_view(549);
+        if(inspect(47)||!(inspect(46)&(1u<<9))||inspect(48)!=55||inspect(49)!=75||
+           inspect(50)!=350||std::abs(static_cast<int>(inspect(51))-89)>1)return fail_view(550);
+        const auto mouse_before=forwarded_mouse_down;
+        if(!click(70,90)||forwarded_mouse_down!=mouse_before+1)return fail_view(551);
+        device->Clear(0,nullptr,D3DCLEAR_TARGET,D3DCOLOR_XRGB(20,20,24),1,0);device->Present(nullptr,nullptr,nullptr,nullptr);
+        {std::vector<std::uint32_t> px;UINT w=0,h=0;if(!capture_pixels(device,px,w,h)||!save_capture(L"background-ui-preview.bmp",px,w,h))return fail_view(552);}
+        // Main sheet, its popup, and a separate log window all outrank the HUD.
+        if(!toggle()||!frames(3)||inspect(44))return fail_view(553);
+        control(24,0);if(!frames(3)||inspect(44)||!at("settings_close"))return fail_view(553);
+        control(21,0);if(!toggle()||!frames(3)||!inspect(44))return fail_view(554);
+        control(27,0);if(!frames(3)||inspect(44)||!inspect(33))return fail_view(555);
+        control(28,0);if(!frames(3)||!inspect(44))return fail_view(555);
+        reply(3);if(!until([&]{return inspect(10)==4&&!inspect(53);},320)){control(30,0);return fail_view(556);}
+        control(11,0);control(12,0);
+        if(!frames(5)||!inspect(44))return fail_view(556); // Enabled HUD also shows idle status.
+        // Task-driven compacting stays foreground work even with background off.
+        if(!toggle()||!frames(3))return fail_view(557);
+        control(25,0);control(1,1001);
+        if(!frames(6)||!inspect(2)||!inspect(8)||inspect(44))return fail_view(558);
+        const auto disconnect_before=fixture_disconnects;
+        if(!close_window("task_window")||!frames(6)||inspect(2)||inspect(8)||inspect(44)||fixture_disconnects!=disconnect_before)return fail_view(559);
+        // With background allowed, closing the compact sheet keeps its task;
+        // disabling background while hidden must stop it immediately.
+        if(!toggle()||!frames(3))return fail_view(560);
+        control(25,2);control(1,1002);
+        if(!frames(5)||inspect(44)||!close_window("task_window")||!frames(5)||!inspect(2)||!inspect(44))return fail_view(561);
+        control(25,0);if(!frames(5)||inspect(2)||inspect(44)||inspect(18))return fail_view(562);
+        // Closing a host task stops automation but restores its temporary
+        // native server override once, without disconnecting the game.
+        const auto host_inspect=reinterpret_cast<unsigned(__cdecl*)()>(GetProcAddress(module,"HostingFixtureInspect"));
+        if(!host_inspect||!toggle()||!frames(5))return fail_view(563);
+        host_control(1);if(!until([&]{return inspect(54)!=0;}))return fail_view(563);
+        host_control(2);if(!frames(8)||!(host_inspect()&16))return fail_view(563);
+        const auto restores_before=fixture_restores,disconnects_before=fixture_disconnects;
+        if(!close_window("main_window")||!frames(10)||(host_inspect()&16)||
+           fixture_restores!=restores_before+1||fixture_disconnects!=disconnects_before)return fail_view(564);
+        device->Release();d3d->Release();DestroyWindow(window);
+        std::error_code cleanup;std::filesystem::remove_all(test_directory,cleanup);return 0;
+    }
     if(history_test) {
         HMODULE steam=LoadLibraryW(argv[5]); if(!steam) return fail_view(300);
         auto servers_pump=reinterpret_cast<void(__cdecl*)()>(GetProcAddress(steam,"FakeServersPump"));
@@ -403,6 +486,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto reveal=reinterpret_cast<void(__cdecl*)(const char*)>(GetProcAddress(module,"ChannelFixtureReveal"));
         const auto data_response=reinterpret_cast<void(__cdecl*)(int)>(GetProcAddress(steam,"FakeSteamDataResponse"));
         const auto joins=reinterpret_cast<int(__cdecl*)()>(GetProcAddress(steam,"FakeSteamJoinCalls"));
+        const auto joined=reinterpret_cast<std::uint64_t(__cdecl*)()>(GetProcAddress(steam,"FakeSteamLabJoinedLobby"));
         const auto data_reads=reinterpret_cast<int(__cdecl*)(int)>(GetProcAddress(steam,"FakeSteamLabReadCount"));
         const auto join_response=reinterpret_cast<void(__cdecl*)(unsigned int)>(GetProcAddress(steam,"FakeSteamJoinResponse"));
         const auto drop_replies=reinterpret_cast<void(__cdecl*)(int)>(GetProcAddress(steam,"FakeSteamLabDropReplies"));
@@ -412,7 +496,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto scenario=reinterpret_cast<void(__cdecl*)(int)>(GetProcAddress(steam,"FakeSteamSetScenario"));
         const auto chat=reinterpret_cast<void(__cdecl*)(std::uint64_t,std::uint64_t,const void*,int)>(GetProcAddress(steam,"FakeSteamLabChat"));
         fixture_room=reinterpret_cast<void(__cdecl*)(bool,bool)>(GetProcAddress(steam,"FakeSteamNativeRoom"));
-        if(!control||!inspect||!rect||!reveal||!data_response||!joins||!data_reads||!join_response||!drop_replies||!pump_steam||!owner||!reply||!scenario||!chat||!fixture_room)return fail_view(481);
+        if(!control||!inspect||!rect||!reveal||!data_response||!joins||!joined||!data_reads||!join_response||!drop_replies||!pump_steam||!owner||!reply||!scenario||!chat||!fixture_room)return fail_view(481);
         const auto frames=[&](int count){for(int i=0;i<count;++i){pump();pump_steam();if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr)))return false;Sleep(15);}return true;};
         const auto until=[&](auto ready,int count=160){for(int i=0;i<count;++i){if(!frames(1))return false;if(ready())return true;}return false;};
         const auto phase=[&](EntryPhase p){return inspect(0)==static_cast<unsigned>(p);};
@@ -434,6 +518,20 @@ int wmain(int argc, wchar_t** argv) {
         control(15,0);control(18,0);if(!frames(3)||inspect(13)!=4)return fail_view(487);
         if(!click(static_cast<int>(rect("first_row",0)+rect("first_row",2)/2),static_cast<int>(rect("first_row",1)+rect("first_row",3)/2)) ||
            !frames(3) || inspect(20)!=3 || inspect(21)!=3 || !rect("server_members",3) || !rect("server_fields",3))return fail_view(499);
+        const auto remembered_selected=inspect(17);
+        // Exercise both real search buttons: existing selection, IP/member
+        // snapshots and visible rows survive while fresh replies are pending.
+        for(const char* action:{"search","continuous_search"}) {
+            const auto remembered_revision=inspect(24);
+            const auto remembered_joins=joins();reply(0);
+            if(!at(action) || !frames(6) || inspect(17)!=remembered_selected || inspect(24)!=remembered_revision ||
+               inspect(10)!=4 || inspect(11)!=4 || inspect(13)!=4 || inspect(20)!=3 || joins()!=remembered_joins+1)
+                return fail_view(513);
+            if(!at("stop_search") || !frames(4))return fail_view(514);
+            reply(3);chat(1001,76561198000000001ULL,packet.data(),static_cast<int>(packet.size()));
+            if(!until([&]{return !inspect(12);}) || inspect(10)!=4 || inspect(13)!=4 ||
+               inspect(17)!=remembered_selected || joins()!=remembered_joins+4)return fail_view(515);
+        }
         const auto before_metadata_joins=joins(),before_metadata_reads=data_reads(0);
         const auto observations=inspect(25);data_response(1);
         if(!at("refresh_lobby") || !until([&]{return !inspect(23);}) || data_reads(0)!=before_metadata_reads+1 ||
@@ -442,14 +540,30 @@ int wmain(int argc, wchar_t** argv) {
         if(!at("refresh_server") || !until([&]{return inspect(24)>server_revision && !inspect(12);}) ||
            inspect(10)!=4 || inspect(11)!=4 || inspect(20)!=3 || joins()!=before_metadata_joins+1)return fail_view(506);
         const auto selected_before_failure=inspect(17);
+        // An accepted ReplyJoinData without IP:port is still cached, but the
+        // hide-without-server option must not display it as a server lobby.
+        const auto before_no_address=inspect(24);reply(0);
+        if(!at("refresh_server") || !until([&]{return joined()==selected_before_failure;}))return fail_view(521);
+        const auto no_address=lab_fixtures::waiting_reply();
+        chat(selected_before_failure,76561198000000001ULL,no_address.data(),static_cast<int>(no_address.size()));
+        if(!until([&]{return inspect(24)>before_no_address && !inspect(12);}) || !frames(3) ||
+           inspect(13)!=3 || inspect(10)!=4 || inspect(17)!=selected_before_failure || !inspect(27) || inspect(26))return fail_view(522);
+        if(!at("hide_without_data") || !frames(3) || inspect(13)!=4 || inspect(27))return fail_view(523);
+        if(!at("hide_without_data") || !frames(3) || inspect(13)!=3 || !inspect(27))return fail_view(524);
+        reply(3);const auto before_address_recovery=inspect(24);
+        if(!at("refresh_server") || !until([&]{return inspect(24)>before_address_recovery && !inspect(12);}) ||
+           !frames(3) || inspect(13)!=4 || inspect(27) || inspect(20)!=3)return fail_view(525);
         // The hide-without-data option remains enabled: neither an admission
         // failure nor a rejected refresh may erase its last accepted snapshot.
+        // Its row is hidden until recovery while its selected details remain.
         for(bool enter_failure:{false,true}) {
             const auto before_failed_revision=inspect(24);
             if(enter_failure)join_response(4);else reply(2);
             if(!at("refresh_server") || !until([&]{return inspect(24)>before_failed_revision && !inspect(12);}) ||
-               !frames(4) || inspect(13)!=4 || inspect(10)!=4 || inspect(20)!=3 || inspect(17)!=selected_before_failure ||
+               !frames(4) || inspect(13)!=3 || inspect(10)!=4 || inspect(20)!=3 || inspect(17)!=selected_before_failure || !inspect(27) ||
                !rect("server_refresh_error",3))return fail_view(508);
+            if(!at("hide_without_data") || !frames(3) || inspect(13)!=4 || inspect(29)!=1 || inspect(27))return fail_view(526);
+            if(!at("hide_without_data") || !frames(3) || inspect(13)!=3 || !inspect(27))return fail_view(527);
             join_response(1);reply(3);
         }
         const auto before_recovered_revision=inspect(24);
@@ -498,7 +612,89 @@ int wmain(int argc, wchar_t** argv) {
         FilterConfig restored;std::string restored_error,restored_source;
         if(!checkpoint_load_filter_config(last_path,restored,restored_error,&restored_source,true) ||
            !same_filter_config(restored,FilterConfig{}) || restored_source!="@builtin" || inspect(10) || inspect(11) ||
-           inspect(13) || inspect(14) || inspect(18) || inspect(19))return fail_view(502);
+           inspect(13) || inspect(14) || inspect(18) || inspect(19)) {
+            std::fprintf(stderr,"Restore check: source=%s default=%d received=%llu total=%llu rows=%llu candidates=%llu armed=%llu type=%llu button=(%.0f,%.0f,%.0f,%.0f) error=%s\n",
+                restored_source.c_str(),same_filter_config(restored,FilterConfig{}),inspect(10),inspect(11),inspect(13),inspect(14),inspect(18),inspect(19),
+                rect("restore_defaults",0),rect("restore_defaults",1),rect("restore_defaults",2),rect("restore_defaults",3),restored_error.c_str());
+            return fail_view(502);
+        }
+        // With hiding disabled, every failed row uses the error text color
+        // and exposes its reason in details. Automatic retry recovers them.
+        owner(true);reply(2);data_response(1);control(20,0);
+        if(!until([&]{return inspect(31)==4;}) || inspect(13)!=4 || inspect(29)!=4)return fail_view(516);
+        control(11,0);
+        if(!at("first_row") || !frames(3) || !rect("server_refresh_error",3) ||
+           !capture(L"channel-v13-failed-rows.bmp"))return fail_view(517);
+        reply(3);
+        if(!until([&]{return inspect(10)==4 && !inspect(22);},350) || inspect(31) || inspect(29) ||
+           inspect(26) || inspect(20)!=3)return fail_view(518);
+        const auto before_invalid=joins();reply(2);data_response(0);control(20,0);
+        if(!until([&]{return inspect(31)==4;}) || inspect(13)!=4)return fail_view(519);
+        control(11,0);
+        if(!until([&]{return !inspect(11) && !inspect(22);},350) || inspect(13) || joins()!=before_invalid+4)
+            return fail_view(520);
+        data_response(1);
+        // Edit the real settings field, then verify persistence and live
+        // application through the single-response cooldown scenario below.
+        control(23,0);
+        if(!frames(3))return fail_view(538);
+        const auto edit_setting=[&](const char* name,wchar_t value) {
+            if(!at(name))return false;
+            BYTE keys[256]{};
+            if(!GetKeyboardState(keys))return false;
+            const BYTE old_control=keys[VK_CONTROL];
+            keys[VK_CONTROL]=0x80;SetKeyboardState(keys);
+            SendMessageW(window,WM_KEYDOWN,VK_CONTROL,1);
+            SendMessageW(window,WM_KEYDOWN,'A',1);
+            const bool ready=frames(1);
+            SendMessageW(window,WM_KEYUP,'A',0);
+            SendMessageW(window,WM_KEYUP,VK_CONTROL,0);
+            keys[VK_CONTROL]=old_control;SetKeyboardState(keys);
+            if(!ready || !frames(1))return false;
+            SendMessageW(window,WM_CHAR,value,0);
+            return frames(2);
+        };
+        if(!edit_setting("server_fetch_attempts",L'3') || !edit_setting("rate_limit_threshold",L'1') ||
+           !at("settings_close") || !frames(3))return fail_view(538);
+        AppSettings rate_settings;
+        if(!checkpoint_load_app_settings(local_directory/L"settings.json",rate_settings) ||
+           rate_settings.server_rate_limit_threshold!=1 || rate_settings.server_fetch_attempts!=3 ||
+           inspect(41)!=3)return fail_view(539);
+        control(21,0);if(!frames(4) || !rect("debug_log",2))return fail_view(528);
+        join_response(15);control(20,0);
+        if(!until([&]{return inspect(32)>0;}) || inspect(31) || inspect(29) || !rect("server_cooldown",3))return fail_view(529);
+        const auto limited_joins=joins();
+        if(!frames(20) || joins()!=limited_joins || !capture(L"channel-v13-rate-limit.bmp"))return fail_view(530);
+        if(!at("debug_log"))return fail_view(531);
+        if(!until([&]{return inspect(33);}) || FindWindowW(L"LobbyShield.DebugLog",nullptr))return fail_view(532);
+        if(!capture(L"channel-v13-overlay-log.bmp"))return fail_view(533);
+        // Closing the main sheet leaves an independent game overlay window,
+        // including working title dragging and mouse capture outside the sheet.
+        if(!toggle() || !frames(3) || inspect(3) || !inspect(33))return fail_view(535);
+        // A real game clears its scene every frame; discard the old host frame
+        // so the screenshot also proves the main sheet is no longer drawn.
+        device->Clear(0,nullptr,D3DCLEAR_TARGET,D3DCOLOR_XRGB(20,20,24),1,0);
+        device->Present(nullptr,nullptr,nullptr,nullptr);
+        const auto old_x=inspect(34),old_y=inspect(35);
+        const auto start=MAKELPARAM(old_x+100,old_y+10),moved=MAKELPARAM(old_x+145,old_y+35);
+        // One frame per synthetic event, as with click(): pumping OS messages
+        // between them would send MouseLeave for this hidden offline HWND.
+        SendMessageW(window,WM_MOUSEMOVE,0,start);device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,start);device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_MOUSEMOVE,MK_LBUTTON,moved);device->Present(nullptr,nullptr,nullptr,nullptr);
+        SendMessageW(window,WM_LBUTTONUP,0,moved);device->Present(nullptr,nullptr,nullptr,nullptr);
+        if(inspect(34)<=old_x+20 || inspect(35)<=old_y+10) {
+            std::fprintf(stderr,"Log drag: (%llu,%llu) -> (%llu,%llu) main=%llu open=%llu\n",old_x,old_y,inspect(34),inspect(35),inspect(3),inspect(33));
+            std::fprintf(stderr,"Mouse=%llu,%llu flags=%llu\n",inspect(38),inspect(39),inspect(40));
+            return fail_view(536);
+        }
+        const auto forwarded=forwarded_mouse_down;
+        if(!click(5,5) || forwarded_mouse_down!=forwarded+1)return fail_view(537);
+        device->Clear(0,nullptr,D3DCLEAR_TARGET,D3DCOLOR_XRGB(20,20,24),1,0);
+        device->Present(nullptr,nullptr,nullptr,nullptr);
+        if(!capture(L"channel-v13-overlay-log-only.bmp"))return fail_view(533);
+        control(22,0);if(!frames(3) || inspect(33))return fail_view(534);
+        control(12,0);join_response(1);
         device->Release();d3d->Release();DestroyWindow(window);std::error_code cleanup;std::filesystem::remove_all(test_directory,cleanup);return 0;
     }
     if(channel_entry_test) {
@@ -584,6 +780,8 @@ int wmain(int argc, wchar_t** argv) {
             fixture_channel_joins!=joins_before_skip || fixture_disconnects!=disconnects_before_skip) return fail_view(401);
         // Quality remains informational even when all metrics are healthy;
         // Skip preserves the current game connection and closes only the UI.
+        // Further hidden membership monitoring now requires explicit opt-in.
+        control(25,1);
         HostingFixtureDisconnect(); if(!frames(12)) return fail_view(402); control(4,0);
         if(!start(first) || !waiting(first) || !playing(first)) return fail_view(403);
         if(!frames(65) || !phase(EntryPhase::Quality) || inspect(3) || !inspect(8) || !fixture_game.identity.channel) return fail_view(404);
@@ -623,7 +821,9 @@ int wmain(int argc, wchar_t** argv) {
             }
             return true;
         };
-        control(10); if(!frames(8)) return fail_view(372);
+        const auto channel_control=reinterpret_cast<void(__cdecl*)(int,std::uint64_t)>(GetProcAddress(module,"ChannelFixtureControl"));
+        if(!channel_control)return fail_view(371);
+        channel_control(25,1);control(10); if(!frames(8)) return fail_view(372);
         auto before=lobby_requests(); control(30);
         const auto lobby_start=GetTickCount64();
         if(!frames(8) || lobby_requests()<=before || GetTickCount64()-lobby_start>=1000) return fail_view(373);
@@ -752,7 +952,13 @@ int wmain(int argc, wchar_t** argv) {
         if(!frames(12) || (inspect()&16) || !(inspect()&1) || !fixture_cancels || fixture_disconnects) return fail_view(227);
         fixture_game.native_gameplay->server_type="group";
         control(5); if(!frames(60)) return fail_view(233);
+        // Tutorial capture: in-room host with the server picker and choices.
+        { std::vector<std::uint32_t> px; UINT w=0,h=0;
+          if (!capture_pixels(device,px,w,h) || !save_capture(L"hosting-room-preview.bmp",px,w,h)) return fail_view(247); }
         control(2); if(!frames(8) || !(inspect()&16) || queue(1)<=3 || queue(1)!=queue(2)) return fail_view(233); // All pages, not just the three visible rows.
+        // Tutorial capture: active host match task with target and address.
+        { std::vector<std::uint32_t> px; UINT w=0,h=0;
+          if (!capture_pixels(device,px,w,h) || !save_capture(L"hosting-task-preview.bmp",px,w,h)) return fail_view(248); }
         const auto first_target=queue(0),frozen_count=queue(2);
         control(6); // A refresh/clear on the other page cannot change this run's frozen rows.
         control(100+static_cast<int>(lobbyscreening::HostTaskAction::Skip));
@@ -978,12 +1184,12 @@ int wmain(int argc, wchar_t** argv) {
            loaded_default.campaigns!=remembered_match.campaigns || !loaded_default.auto_join ||
            !lobbyscreening::same_search_options(loaded_default.search,remembered_match.search)) return fail_view(296);
         // An idle hidden plugin does not render ImGui or resume native work.
-        // Sample only every two seconds, while retaining the open hotkey.
+        // Background is off: retain the hotkey without any game sampling.
         if(inspect()&1) control(10);
         if(!frames(12)) return fail_view(297);
         const auto idle_samples=fixture_samples,idle_starts=fixture_starts,idle_cancels=fixture_cancels,idle_disconnects=fixture_disconnects,idle_menus=dispatches();
         if(!frames(35) || fixture_samples!=idle_samples) return fail_view(297);
-        if(!frames(90) || fixture_samples<=idle_samples || fixture_samples>idle_samples+2 ||
+        if(!frames(90) || fixture_samples!=idle_samples ||
            fixture_starts!=idle_starts || fixture_cancels!=idle_cancels || fixture_disconnects!=idle_disconnects ||
            dispatches()!=idle_menus || (inspect()&3)) return fail_view(298);
         device->Release(); d3d->Release(); DestroyWindow(window);
@@ -1116,10 +1322,12 @@ int wmain(int argc, wchar_t** argv) {
             if (!capture_pixels(device, pixels, width, height) || !save_capture(argv[6], pixels, width, height)) return fail_view(158);
         }
         const int previous_mouse_down = forwarded_mouse_down;
-        if (!click(1100, 620) || forwarded_mouse_down != previous_mouse_down) return fail_ui(159);
-        if (!click(100, 350) || forwarded_mouse_down != previous_mouse_down + 1) return fail_ui(155);
-        if (!click(1050, 692) || forwarded_mouse_down != previous_mouse_down + 1) return fail_ui(160);
-        if (!click(1100, 620) || forwarded_mouse_down != previous_mouse_down + 2) return fail_ui(161);
+        // Background is off. Closing the main sheet ends matching rather than
+        // silently keeping a compact sheet; every subsequent click reaches game.
+        if (!click(1100, 620) || forwarded_mouse_down != previous_mouse_down + 1) return fail_ui(159);
+        if (!click(100, 350) || forwarded_mouse_down != previous_mouse_down + 2) return fail_ui(155);
+        if (!click(1050, 692) || forwarded_mouse_down != previous_mouse_down + 3) return fail_ui(160);
+        if (!click(1100, 620) || forwarded_mouse_down != previous_mouse_down + 4) return fail_ui(161);
         if (!toggle()) return fail_view(156);
         pump();
         if (dispatches() != 3) return fail_view(157);
@@ -1180,6 +1388,10 @@ int wmain(int argc, wchar_t** argv) {
         if(!click(1253,455)) return fail_group(196);
         if(!click(905,475) || !click(950,475) || !click(1240,433)) return fail_group(196); // Cancel selection.
         if(!checkpoint_load_group_filters(filters_path,saved_filters,error) || saved_filters.keywords.size()!=2) return fail_group(196);
+        // Tutorial capture: server tab with a selected row, refreshed details
+        // and two keyword rules on screen.
+        { std::vector<std::uint32_t> px; UINT w=0,h=0;
+          if (!capture_pixels(device,px,w,h) || !save_capture(L"server-ui-preview.bmp",px,w,h)) return fail_group(221); }
         if(!click(905,475) || !click(950,475) || !click(1195,433)) return fail_group(196);
         Sleep(400); if(FAILED(device->Present(nullptr,nullptr,nullptr,nullptr))) return fail_group(196);
         if(!checkpoint_load_group_filters(filters_path,saved_filters,error) || !saved_filters.keywords.empty()) return fail_group(197);

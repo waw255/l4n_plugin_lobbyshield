@@ -71,9 +71,11 @@ struct SteamFunctions {
 class Controller {
 public:
     using Clock = std::uint64_t (*)();
-    explicit Controller(Clock clock = nullptr, const Controller* inventory_source = nullptr);
+    explicit Controller(Clock clock = nullptr, const Controller* inventory_source = nullptr, bool retain_results = false);
     bool start(bool continuous, const SearchOptions& options = {}, const std::vector<std::string>& selected_campaigns = {});
     void stop();
+    // Close-window cancellation preserves rows but discards in-flight results.
+    void cancel();
     void clear_results();
     void reset_for_config();
     bool set_debug_logging(bool enabled);
@@ -125,6 +127,9 @@ private:
     SearchOptions options_;
     std::vector<std::string> selected_campaigns_;
     Catalog catalog_;
+    // The channel keeps its in-memory history across explicit searches;
+    // matching controllers still start with a fresh candidate catalog.
+    bool retain_results_ = false;
     InstalledMaps installed_maps_;
     bool maps_refreshed_ = false;
     Query retry_query_;

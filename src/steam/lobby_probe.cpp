@@ -124,6 +124,7 @@ const ProbeLobbyData* ProbeController::data(std::uint64_t lobby) const {
 }
 void ProbeController::add_log(std::string message, int callback, std::uint64_t lobby,
                             std::uint64_t call, const std::string& timestamp, std::uint64_t generation) {
+    diagnostic((lobby?"大厅 "+std::to_string(lobby)+" ":"")+message);
     log_.push_back({timestamp.empty() ? now_timestamp() : timestamp, std::move(message), callback,
                     lobby, call, generation ? generation : generation_.load()});
     ++log_revision_;
@@ -197,7 +198,7 @@ bool ProbeController::request_data(std::uint64_t lobby, std::string& error) {
     if (query_lobby_) { error = "等待上一条大厅数据请求返回。"; return false; }
     if (!ready(lobby, error)) return false;
     query_lobby_ = lobby; query_started_ = clock_(); receiving_query_.store(lobby);
-    auto& value = record(lobby); value.query_pending = true; value.metadata_received = false; value.query_status = "等待大厅数据。";
+    auto& value = record(lobby); value.query_pending = true; value.query_replied = false; value.metadata_received = false; value.query_status = "等待大厅数据。";
     add_log("RequestLobbyData：请求大厅数据", 0, lobby);
     if (!request_data_(matchmaking_, lobby)) {
         query_lobby_ = 0; receiving_query_.store(0); value.query_pending = false;
@@ -205,6 +206,10 @@ bool ProbeController::request_data(std::uint64_t lobby, std::string& error) {
         add_log(error, 0, lobby); return false;
     }
     return true;
+}
+void ProbeController::cancel_data_request() {
+    if(query_lobby_) record(query_lobby_).query_pending=false;
+    query_lobby_=0; receiving_query_.store(0);
 }
 void ProbeController::read_metadata(std::uint64_t lobby) {
     auto& value = record(lobby);
@@ -435,7 +440,9 @@ void ProbeController::finish_join(const Event& event) {
         phase_ = cancelled_ ? ProbePhase::Left : ProbePhase::Failed;
         status_ = cancelled_ ? "入厅已取消，迟到结果已清理。" : event.failed ? failure :
             event.value == 1 ? "Steam 返回的大厅 ID 与请求不符。" : "Steam 入厅失败，结果码：" + std::to_string(event.value);
-        if (fetch_.active && !fetch_item_finished_) finish_fetch_item(ProbeFetchPhase::Failed, status_, event.received_ms);
+        const bool limited=!cancelled_ && !event.failed && event.value==15;
+        if(limited)status_="Steam 入厅过于频繁（结果码 15）。";
+        if (fetch_.active && !fetch_item_finished_) finish_fetch_item(limited?ProbeFetchPhase::RateLimited:ProbeFetchPhase::Failed, status_, event.received_ms);
         return;
     }
     joined_lobby_ = target_lobby_; phase_ = ProbePhase::Joined;
@@ -472,6 +479,7 @@ void ProbeController::tick() {
             if (lobby_data) {
                 if (event.value && !event.failed) read_metadata(event.lobby);
                 if (event.lobby == query_lobby_) {
+                    value.query_replied = !event.failed;
                     value.query_pending = false; value.query_status = event.value && !event.failed ? "大厅数据已返回。" : "大厅数据读取失败。";
                     query_lobby_ = 0; receiving_query_.store(0);
                 }

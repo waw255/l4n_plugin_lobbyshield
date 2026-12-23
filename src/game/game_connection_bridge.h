@@ -25,6 +25,7 @@ public:
     // Member matching continues to use the guarded expected-identity method.
     bool request_disconnect_current();
     void cancel_disconnect();
+    void suspend();
     DisconnectStatus disconnect_status() const;
 private:
     HWND window_ = nullptr;
@@ -34,6 +35,7 @@ private:
     mutable std::mutex mutex_;
     GameConnectionSnapshot latest_;
     bool sampling_ = false;
+    std::uintptr_t sample_generation_ = 0;
     std::uint64_t next_sample_ = 0;
     std::uintptr_t generation_ = 0;
     ConnectionIdentity disconnect_target_;
