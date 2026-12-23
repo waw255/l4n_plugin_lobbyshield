@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <windows.h>
 
 using namespace lobbyscreening;
@@ -106,11 +107,60 @@ int main() {
     assert(valid_hotkey(settings.hotkey) && settings.hotkey.key == VK_F10 && settings.hotkey.shift && !settings.show_debug);
     settings.hotkey = {VK_F8, true, false, true};
     settings.show_debug = true;
+    assert(settings.debug_log_lines==1500);
+    assert(settings.server_rate_limit_threshold==50);
+    assert(settings.server_fetch_attempts==2);
+    assert(!settings.background_running && !settings.background_compact);
+    settings.background_running=settings.background_compact=true;
+    settings.server_fetch_attempts=7;
+    settings.server_rate_limit_threshold=37;
+    settings.debug_log_lines=2400;
     const auto settings_path = directory / L"settings.json";
     assert(save_app_settings(settings_path, settings));
     AppSettings loaded_settings;
     assert(load_app_settings(settings_path, loaded_settings));
     assert(loaded_settings.hotkey.key == VK_F8 && loaded_settings.hotkey.control && loaded_settings.hotkey.shift && loaded_settings.show_debug);
+    assert(loaded_settings.debug_log_lines==2400);
+    assert(loaded_settings.server_rate_limit_threshold==37);
+    assert(loaded_settings.server_fetch_attempts==7);
+    assert(loaded_settings.background_running && loaded_settings.background_compact);
+    { // Existing settings without this field still use the default log limit.
+      std::ifstream input(settings_path);
+      std::string legacy((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+      const auto start=legacy.find("\"debug_log_lines\"");assert(start!=std::string::npos);
+      const auto end=legacy.find(',',start);assert(end!=std::string::npos);
+      legacy.erase(start,end-start+1);
+      const auto threshold_start=legacy.find("\"server_rate_limit_threshold\"");assert(threshold_start!=std::string::npos);
+      const auto threshold_end=legacy.find(',',threshold_start);assert(threshold_end!=std::string::npos);
+      legacy.erase(threshold_start,threshold_end-threshold_start+1);
+      const auto attempts_start=legacy.find("\"server_fetch_attempts\"");assert(attempts_start!=std::string::npos);
+      const auto attempts_end=legacy.find(',',attempts_start);assert(attempts_end!=std::string::npos);
+      legacy.erase(attempts_start,attempts_end-attempts_start+1);
+      for(const char* key:{"background_running","background_compact"}) {
+        const auto begin=legacy.find(std::string("\"")+key+"\"");assert(begin!=std::string::npos);
+        const auto finish=legacy.find(',',begin);assert(finish!=std::string::npos);
+        legacy.erase(begin,finish-begin+1);
+      }
+      const auto legacy_path=directory/L"settings-before-debug-log.json";
+      {std::ofstream output(legacy_path);output<<legacy;}
+      AppSettings defaults;assert(load_app_settings(legacy_path,defaults) && defaults.debug_log_lines==1500 && defaults.server_rate_limit_threshold==50 && defaults.server_fetch_attempts==2);
+      assert(!defaults.background_running && !defaults.background_compact);
+    }
+    settings.debug_log_lines=99;assert(!save_app_settings(settings_path,settings));
+    settings.debug_log_lines=10001;assert(!save_app_settings(settings_path,settings));
+    settings.debug_log_lines=2400;
+    settings.server_rate_limit_threshold=0;assert(!save_app_settings(settings_path,settings));
+    settings.server_rate_limit_threshold=10001;assert(!save_app_settings(settings_path,settings));
+    for(int count:{1,10000}) {settings.server_rate_limit_threshold=count;assert(save_app_settings(directory/L"rate-limit.json",settings));}
+    settings.server_rate_limit_threshold=37;
+    settings.server_fetch_attempts=0;assert(!save_app_settings(settings_path,settings));
+    settings.server_fetch_attempts=10001;assert(!save_app_settings(settings_path,settings));
+    for(int count:{1,10000}) {settings.server_fetch_attempts=count;assert(save_app_settings(directory/L"fetch-attempts.json",settings));}
+    settings.server_fetch_attempts=7;
+    settings.background_running=false;
+    assert(!save_app_settings(directory/L"invalid-background.json",settings));
+    settings.background_compact=false;
+    assert(save_app_settings(directory/L"no-background.json",settings));
     settings.hotkey = {VK_ESCAPE, false, false, false};
     assert(!save_app_settings(settings_path, settings));
     settings.hotkey = {VK_F4, false, true, false};

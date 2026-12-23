@@ -12,6 +12,10 @@ bool EntryCheck::start(std::uint64_t lobby,const MatchSettings& settings,bool cl
 bool EntryCheck::active() const { return phase_==EntryPhase::Lobby || phase_==EntryPhase::Map || phase_==EntryPhase::Quality; }
 void EntryCheck::fail(std::string reason) { phase_=EntryPhase::Failed; message_=std::move(reason); }
 void EntryCheck::skip() { phase_=EntryPhase::Skipped; message_="已跳过检查，交由游戏继续连接。"; }
+void EntryCheck::stop() {
+    if(busy()) {phase_=EntryPhase::Cancelled;message_="入厅检查已停止。";}
+    present_=false;close_deadline_=0;
+}
 void EntryCheck::leave() { phase_=EntryPhase::Leaving; message_="正在离开大厅并结束检查。"; }
 void EntryCheck::update(const EntryObservation& o,std::uint64_t now) {
     if(phase_==EntryPhase::Idle || phase_==EntryPhase::Cancelled || phase_==EntryPhase::Complete) return;

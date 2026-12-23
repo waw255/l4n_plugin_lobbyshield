@@ -47,4 +47,4 @@ ctest --test-dir build --output-on-failure
 
 产物：`build/LobbyScreening.dll`。`scripts/` 是供 AI 使用的安装辅助脚本。
 
-[开发说明](docs/development.md) · [Steam 字段](docs/steam-lobby-fields.md) · [文件存储](docs/storage.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE)
+[常用案例教程](docs/tutorial.md) · [开发说明](docs/development.md) · [Steam 字段](docs/steam-lobby-fields.md) · [文件存储](docs/storage.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MIT 协议](LICENSE)

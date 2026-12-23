@@ -90,6 +90,16 @@ int main() {
     bridge.poll(idle_start, 2000); pump(); const auto idle_samples = samples;
     bridge.poll(idle_start + 1999, 2000); pump(); assert(samples == idle_samples);
     bridge.poll(idle_start + 2000, 2000); pump(); assert(samples == idle_samples + 1);
+    const auto before_suspend=samples;
+    bridge.poll(idle_start+4000,2000);
+    assert(bridge.request_disconnect_current());
+    bridge.suspend();pump();
+    assert(samples==before_suspend && disconnects==4);
+    // A reopened foreground task can sample again; a stale queued message
+    // from the previous visibility generation cannot add an extra sample.
+    bridge.poll(idle_start+6000,2000);bridge.suspend();
+    bridge.poll(idle_start+6001,2000);pump();
+    assert(samples==before_suspend+1);
     DestroyWindow(window);
     std::cout << "Window-thread sampling and queued disconnect checks passed\n";
 }

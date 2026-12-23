@@ -12,15 +12,17 @@ void GameConnectionBridge::poll(std::uint64_t now, std::uint64_t interval) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (next_sample_ > now + interval) next_sample_ = now;
     if (!window_ || !message_ || sampling_ || now < next_sample_) return;
-    sampling_ = PostMessageW(window_, message_, 0, 0) != FALSE;
+    sampling_ = PostMessageW(window_, message_, ++sample_generation_, 0) != FALSE;
     next_sample_ = now + interval;
 }
 
 bool GameConnectionBridge::handle(UINT message, WPARAM wparam, LPARAM lparam) {
     if (!message_ || message != message_) return false;
     if (lparam == 0) {
+        { std::lock_guard<std::mutex> lock(mutex_); if(!sampling_ || wparam!=sample_generation_) return true; }
         const auto sampled = sampler_();
         std::lock_guard<std::mutex> lock(mutex_);
+        if(wparam!=sample_generation_) return true;
         latest_ = sampled;
         sampling_ = false;
     } else if (lparam == 1) {
@@ -82,6 +84,11 @@ void GameConnectionBridge::cancel_disconnect() {
     ++generation_;
     disconnect_status_ = DisconnectStatus::None;
     disconnect_current_=false;
+}
+void GameConnectionBridge::suspend() {
+    cancel_disconnect();
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++sample_generation_; sampling_=false; next_sample_=0;
 }
 
 DisconnectStatus GameConnectionBridge::disconnect_status() const {

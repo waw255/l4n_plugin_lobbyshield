@@ -42,13 +42,14 @@ struct ProbeLobbyData {
     std::vector<ProbeMember> members;
     bool metadata_received = false;
     bool query_pending = false;
+    bool query_replied = false;
     std::string timestamp, query_status;
     ProbeServerData server_read, server_event;
     std::size_t server_events = 0;
     ProbeSessionData session;
 };
 enum class ProbeFetchMode { FastJoin };
-enum class ProbeFetchPhase { Queued, Joining, WaitingReply, Received, Rejected, Failed, TimedOut, Cancelled };
+enum class ProbeFetchPhase { Queued, Joining, WaitingReply, Received, Rejected, Failed, TimedOut, Cancelled, RateLimited };
 struct ProbeFetchResult {
     ProbeFetchPhase phase = ProbeFetchPhase::Queued;
     std::string status;
@@ -98,6 +99,7 @@ public:
     bool join(std::uint64_t lobby, const ProbeEnvironment& environment, std::string& error);
     void leave();
     bool request_data(std::uint64_t lobby, std::string& error);
+    void cancel_data_request();
     bool read_server(std::uint64_t lobby, std::string& error);
     bool refresh_members(std::uint64_t lobby, std::string& error);
     void set_profile_reader(ProfileReader reader) { profile_reader_ = reader; }

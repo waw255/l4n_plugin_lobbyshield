@@ -47,6 +47,11 @@ struct MatchSettings {
 struct AppSettings {
     Hotkey hotkey;
     bool show_debug = false;
+    bool background_running = false;
+    bool background_compact = false;
+    int debug_log_lines = 1500;
+    int server_rate_limit_threshold = 50;
+    int server_fetch_attempts = 2;
     bool double_click_join = true;
     int list_page_size = 1000;
     MatchSettings matching;

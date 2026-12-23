@@ -53,6 +53,7 @@ public:
     bool handle(UINT message);
     std::optional<NativeLobbyResult> take_result();
     bool busy() const;
+    void cancel();
     void set_task_generation(std::uint64_t generation);
     void set_entry_generation(std::uint64_t generation);
 private:
@@ -63,6 +64,7 @@ private:
     std::optional<NativeLobbyRequest> pending_;
     std::optional<NativeLobbyResult> result_;
     bool executing_ = false;
+    std::uint64_t cancellation_generation_ = 0;
     std::uint64_t task_generation_ = 0;
     std::uint64_t entry_generation_ = 0;
 };

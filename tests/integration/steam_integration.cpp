@@ -264,6 +264,35 @@ int wmain(int argc, wchar_t** argv) {
     ++fake_time; controller.tick();
     assert(requests()==before_next_batch+1 && controller.waiting());
     controller.stop(); pump(); controller.tick();
+    // Channel searches accumulate by ID for this process, including lobbies
+    // absent from a later response; matching's default reset behavior stays above.
+    lobbyscreening::Controller history(clock_now, nullptr, true);
+    auto history_options = fixture;
+    history_options.string_filters = {{true, "case_tag", "alpha", 0}};
+    assert(history.start(false, history_options, {"L4D2C1"}));
+    history.tick(); pump(); history.tick(); history.stop();
+    assert(history.catalog().records().size() == 1);
+    const auto remembered = history.catalog().records().at(1001);
+    history_options.string_filters = {{true, "case_tag", "beta", 0}};
+    assert(history.start(false, history_options, {"L4D2C1"}));
+    assert(history.catalog().records().count(1001));
+    history.tick(); pump(); history.tick(); history.stop();
+    assert(history.catalog().records().size() == 3 && history.catalog().records().count(1001));
+    assert(history.catalog().records().at(1001).first_seen == remembered.first_seen &&
+           history.catalog().records().at(1001).observations == remembered.observations);
+    history_options.string_filters = {{true, "case_tag", "zeta", 0}};
+    assert(history.start(true, history_options, {"L4D2C1"}));
+    history.tick(); pump(); history.tick();
+    assert(history.catalog().records().size() == 4);
+    fake_time += 5000; history.tick(); pump(); history.tick(); history.stop();
+    assert(history.catalog().records().size() == 4 && history.catalog().records().at(1004).observations == 2);
+    history.clear_results();
+    assert(history.catalog().records().empty());
+    assert(history.start(false, history_options, {"L4D2C1"}));
+    history.tick(); pump(); history.tick(); history.stop();
+    assert(history.catalog().records().size() == 1 && history.catalog().records().count(1004));
+    lobbyscreening::Controller next_process(clock_now, nullptr, true);
+    assert(next_process.catalog().records().empty()); // No disk-backed history.
     std::filesystem::remove_all(configs);
     FreeLibrary(steam);
     std::cout << "Steam filters, configuration switching and logging integration passed\n";

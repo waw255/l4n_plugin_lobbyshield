@@ -73,6 +73,13 @@ target_compile_options(game_bridge_tests PRIVATE /UNDEBUG)
 add_test(NAME game_bridge_tests COMMAND game_bridge_tests)
 set_tests_properties(game_bridge_tests PROPERTIES TIMEOUT 10)
 
+add_executable(debug_log_window_tests integration/debug_log_window_tests.cpp
+    "${plugin_sources}/ui/debug_log_window.cpp")
+target_link_libraries(debug_log_window_tests PRIVATE lobby_core lobby_widgets user32 shell32 imm32)
+target_compile_options(debug_log_window_tests PRIVATE /UNDEBUG)
+add_test(NAME debug_log_window_tests COMMAND debug_log_window_tests)
+set_tests_properties(debug_log_window_tests PROPERTIES TIMEOUT 20)
+
 add_executable(native_lobby_tests integration/native_lobby_tests.cpp
     "${plugin_sources}/game/native_lobby.cpp"
     "${plugin_sources}/game/native_lobby_bridge.cpp"
@@ -164,8 +171,9 @@ add_test(NAME server_history_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixtur
 add_test(NAME search_scheduling_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --search-scheduling-check $<TARGET_FILE:fake_steam>)
 add_test(NAME channel_entry_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --channel-entry-check $<TARGET_FILE:fake_steam>)
 add_test(NAME channel_pipeline_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --channel-pipeline-check $<TARGET_FILE:fake_steam>)
+add_test(NAME background_ui COMMAND d3d_host $<TARGET_FILE:hosting_ui_fixture> $<TARGET_FILE:fake_inputsystem> $<TARGET_FILE:fake_vstdlib> --background-check $<TARGET_FILE:fake_steam>)
 set_tests_properties(d3d_host ime_integration ime_integration_ansi controls_ui hotkey_restart
-    maximize_restore layout_ui profile_ui matching_ui server_group_ui hosting_ui hosting_recovery_ui server_history_ui search_scheduling_ui channel_entry_ui channel_pipeline_ui PROPERTIES SKIP_RETURN_CODE 77)
+    maximize_restore layout_ui profile_ui matching_ui server_group_ui hosting_ui hosting_recovery_ui server_history_ui search_scheduling_ui channel_entry_ui channel_pipeline_ui background_ui PROPERTIES SKIP_RETURN_CODE 77)
 
 # Directory cleanup must not change where existing tests create their artifacts.
 get_property(lobby_tests DIRECTORY PROPERTY TESTS)

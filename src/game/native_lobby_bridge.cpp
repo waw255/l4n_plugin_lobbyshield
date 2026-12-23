@@ -17,10 +17,12 @@ bool NativeLobbyBridge::request(const NativeLobbyRequest& request) {
 bool NativeLobbyBridge::handle(UINT message) {
     if (!message_ || message != message_) return false;
     NativeLobbyRequest request;
+    std::uint64_t cancellation_generation;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!pending_ || executing_) return true;
         request = std::move(*pending_);
+        cancellation_generation=cancellation_generation_;
         pending_.reset();
         executing_ = true;
     }
@@ -34,7 +36,7 @@ bool NativeLobbyBridge::handle(UINT message) {
     if(!result.completed_ms) result.completed_ms=GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        result_ = std::move(result);
+        if(cancellation_generation==cancellation_generation_) result_ = std::move(result);
         executing_ = false;
     }
     return true;
@@ -48,6 +50,11 @@ std::optional<NativeLobbyResult> NativeLobbyBridge::take_result() {
 bool NativeLobbyBridge::busy() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return pending_.has_value() || executing_ || result_.has_value();
+}
+void NativeLobbyBridge::cancel() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++cancellation_generation_;
+    pending_.reset(); result_.reset();
 }
 void NativeLobbyBridge::set_task_generation(std::uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);

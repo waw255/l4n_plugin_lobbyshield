@@ -1,4 +1,5 @@
 #include "steam/steam.h"
+#include "core/debug_log.h"
 #include "storage/config.h"
 #include "storage/json_config.h"
 #include <algorithm>
@@ -77,6 +78,7 @@ bool prepare_storage(std::string& error) {
 }
 
 void diagnostic(const std::string& message) {
+    debug_log().append(message);
     if (!diagnostics_enabled.load()) return;
     const auto directory = data_directory();
     if (directory.empty()) return;
@@ -116,7 +118,7 @@ bool SteamFunctions::load(std::string& error) {
            resolve(module, get_server, "SteamAPI_ISteamMatchmaking_GetLobbyGameServer", error);
 }
 
-Controller::Controller(Clock clock, const Controller* inventory_source) : callback_(this),
+Controller::Controller(Clock clock, const Controller* inventory_source, bool retain_results) : callback_(this), retain_results_(retain_results),
     installed_maps_(inventory_source ? inventory_source->installed_maps_ : InstalledMaps{}), clock_(clock ? clock : milliseconds) {}
 
 void Controller::scan_installed_maps() {
@@ -207,7 +209,7 @@ bool Controller::start(bool continuous, const SearchOptions& options, const std:
     options_ = options;
     selected_campaigns_ = selected_campaigns;
     planner_.reset(options_, selected_campaigns_);
-    catalog_.clear();
+    if (!retain_results_) catalog_.clear();
     batches_ = 0;
     saturated_ = 0;
     current_query_text_.clear();
@@ -228,6 +230,14 @@ void Controller::stop() {
     has_retry_ = false;
     status_ = waiting() ? "已停止新请求，正在等待当前请求。" : "搜索已停止。";
     diagnostic("Search stopped");
+}
+
+void Controller::cancel() {
+    stop();
+    std::lock_guard<std::mutex> lock(mutex_);
+    completed_.clear();
+    discard_in_flight_=in_flight_call_!=0;
+    maps_refreshed_=true;
 }
 
 void Controller::clear_results() {
@@ -372,6 +382,7 @@ void Controller::handle_batch(Batch batch) {
         if (!running_) status_ = "搜索已停止。";
         return;
     }
+    diagnostic("大厅搜索 "+batch.status+"：返回 "+std::to_string(batch.returned)+" 条"+(batch.error.empty()?"":"；"+batch.error));
     for (auto& lobby : batch.lobbies) lobby.install_state = determine_install_state(lobby);
     const bool saved = write_log(batch);
     ++batches_;
@@ -460,7 +471,7 @@ void Controller::tick() {
 }
 
 Controller& controller() {
-    static Controller instance;
+    static Controller instance(nullptr, nullptr, true);
     instance.use_increasing_round_delay(true);
     return instance;
 }

@@ -1,6 +1,7 @@
 # Data models, filtering, persistence and state machines. No live Steam session.
 add_library(lobby_core STATIC
     core/core.cpp
+    core/debug_log.cpp
     core/entry_check.cpp
     core/type_filter.cpp
     core/hosting.cpp
@@ -50,6 +51,7 @@ add_library(LobbyScreening SHARED
     game/native_lobby.cpp
     game/native_lobby_bridge.cpp
     ui/overlay.cpp
+    ui/debug_log_window.cpp
     ui/input/ime.cpp
     ui/theme/theme_background.cpp
     ui/theme/theme_settings.cpp

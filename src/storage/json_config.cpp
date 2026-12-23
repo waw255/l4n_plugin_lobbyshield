@@ -96,6 +96,10 @@ std::string config_json(const AppSettings& v) {
     auto j=header("settings");
     j["hotkey"]={{"key",v.hotkey.key},{"control",v.hotkey.control},{"alt",v.hotkey.alt},{"shift",v.hotkey.shift}};
     j["show_debug"]=v.show_debug; j["double_click_join"]=v.double_click_join; j["list_page_size"]=v.list_page_size;
+    j["background_running"]=v.background_running; j["background_compact"]=v.background_compact;
+    j["debug_log_lines"]=v.debug_log_lines;
+    j["server_rate_limit_threshold"]=v.server_rate_limit_threshold;
+    j["server_fetch_attempts"]=v.server_fetch_attempts;
     const auto& m=v.matching;
     j["matching"]={{"candidate_seconds",m.candidate_seconds},{"connect_seconds",m.connect_seconds},{"loading_seconds",m.loading_seconds},
         {"quality_seconds",m.quality_seconds},{"cooldown_seconds",m.cooldown_seconds},{"max_ping_ms",m.max_ping_ms},
@@ -114,6 +118,11 @@ bool parse_config_json(const std::string& text,AppSettings& v,std::string& error
     return parse(error,[&] { const auto j=document(text,"settings"); AppSettings loaded;
         const auto& h=j.at("hotkey"); field(h,"key",loaded.hotkey.key); field(h,"control",loaded.hotkey.control); field(h,"alt",loaded.hotkey.alt); field(h,"shift",loaded.hotkey.shift);
         field(j,"show_debug",loaded.show_debug); field(j,"double_click_join",loaded.double_click_join); field(j,"list_page_size",loaded.list_page_size);
+        field(j,"background_running",loaded.background_running); field(j,"background_compact",loaded.background_compact);
+        if(!loaded.background_running) loaded.background_compact=false;
+        field(j,"debug_log_lines",loaded.debug_log_lines);
+        field(j,"server_rate_limit_threshold",loaded.server_rate_limit_threshold);
+        field(j,"server_fetch_attempts",loaded.server_fetch_attempts);
         if(j.contains("matching")) { const auto& m=j.at("matching");
             field(m,"candidate_seconds",loaded.matching.candidate_seconds); field(m,"connect_seconds",loaded.matching.connect_seconds);
             field(m,"loading_seconds",loaded.matching.loading_seconds); field(m,"quality_seconds",loaded.matching.quality_seconds);

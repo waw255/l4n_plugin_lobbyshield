@@ -17,6 +17,7 @@ public:
     std::uint64_t remaining_close_ms(std::uint64_t now) const { return close_deadline_>now?close_deadline_-now:0; }
     void fail(std::string reason);
     void skip();
+    void stop();
     void leave();
     bool active() const;
     bool busy() const { return active() || phase_==EntryPhase::Leaving; }
